@@ -126,3 +126,11 @@ export interface ResetProjectResponse {
   resetDistricts: number;
   deletedSpots: number;
 }
+
+export interface ReverseGeocodeResult {
+  address: string;
+  prefecture: string;
+  municipality: string;
+  town: string;
+  source: 'polygon' | 'open-reverse-geocoder';
+}

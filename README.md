@@ -15,13 +15,14 @@
   - 検索・状態フィルタ付きの街区一覧ドロワー、ロケ地リセット（訪問地点の保持／削除を選択可能）
 - **ロケ地決定モード**
   - 未ロケ街区を束にしたトランプの山から、「シャッフル開始」→カードタップ→3Dフリップで次のロケ地をランダム決定
-  - 確定した街区は地図上で赤色に表示（複数街区の連続決定に対応）
+  - 確定した街区は地図上で赤色に表示（複数街区の連続決定に対応、誤って決定した街区は「決定取消」で未ロケに戻せる。街区一覧ドロワーや街歩き地図から未ロケ街区を手動で「ロケ決定」にすることも可能）
 - **街歩き地図モード**
   - MapLibre GL JS を使用し、背景地図（OpenStreetMap / 地理院地図: 標準・淡色・写真）を街区ポリゴンを保持したまま切り替え
   - 現在位置表示（`flyTo` 移動）および街区全体へ戻るボタン
   - 地図タップで訪問地点（場所名・住所・電話番号・コメント・複数写真）を登録、ピンタップで編集・位置微調整（ドラッグまたは地図タップ）・確認付き削除
   - 住所入力欄から Geolonia Community Geocoder でジオコーディングし、該当位置へ移動してピンを登録
-  - 「ロケ完了」で新規登録・編集・位置変更・削除をロック、「ロケ再開」で再編集可能
+  - 訪問地点ダイアログの「緯度経度から住所取得」ボタンで、保持中の街区ポリゴン（都道府県＋市区町村＋町名）および `@geolonia/open-reverse-geocoder`（範囲外の都道府県＋市区町村補完）から住所を自動補完
+  - 「ロケ完了」で新規登録・編集・位置変更・削除をロック、「ロケ再開」で再編集可能（未ロケ街区は「ロケ決定」、決定済み街区は「決定取消」で状態を変更可能）
 - **GIS向け GeoJSON エクスポート**
   - 市区町村プロジェクト（一覧・街区表示モード）からは市区町村一式、街歩き地図モードからは街区一式を GeoJSON（街区ポリゴン＋訪問地点Pointを統合）としてダウンロード可能
 
@@ -81,6 +82,7 @@ npm run fetch:municipalities
 
 - **街区・市区町村ポリゴンデータ**: [住所LOD (Linked Open Addresses Japan)](https://uedayou.net/loa/)
 - **ジオコーディング**: [Geolonia Community Geocoder](https://github.com/geolonia/community-geocoder)
+- **逆ジオコーディング**: [@geolonia/open-reverse-geocoder](https://github.com/geolonia/open-reverse-geocoder)（保持街区ポリゴン外の補完に利用）
 - **背景地図タイル**:
   - [OpenStreetMap](https://www.openstreetmap.org/) (`© OpenStreetMap contributors`)
   - [国土地理院タイル](https://maps.gsi.go.jp/development/ichiran.html) (`© 国土地理院`)

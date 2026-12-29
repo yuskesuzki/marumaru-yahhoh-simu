@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   Crosshair,
   Download,
+  Flag,
   Loader2,
   Lock,
   MapPin,
@@ -15,6 +16,7 @@ import {
   PlayCircle,
   Search,
   Target,
+  Undo2,
   X,
 } from 'lucide-react';
 import type { DistrictDetail, DistrictStatus, SpotItem } from '../../shared/types';
@@ -599,6 +601,44 @@ export function WalkMapPage() {
     }
   };
 
+  // Issue #6: ロケ決定済みを取り消して未ロケに戻す
+  const handleCancelSelected = async () => {
+    if (!district || district.status !== 'selected' || statusUpdating) return;
+    if (movingState) {
+      showToast('先にピンの位置微調整を確定またはキャンセルしてください。', 'info');
+      return;
+    }
+    setStatusUpdating(true);
+    try {
+      await api.updateDistrictStatus(district.id, 'unvisited');
+      setDistrict((prev) => (prev ? { ...prev, status: 'unvisited' } : prev));
+      showToast(`「${district.name}」のロケ決定を取り消しました`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '決定取消に失敗しました', 'error');
+    } finally {
+      setStatusUpdating(false);
+    }
+  };
+
+  // Issue #6: 未ロケ街区を手動で「ロケ決定」状態にする
+  const handleMarkSelected = async () => {
+    if (!district || district.status !== 'unvisited' || statusUpdating) return;
+    if (movingState) {
+      showToast('先にピンの位置微調整を確定またはキャンセルしてください。', 'info');
+      return;
+    }
+    setStatusUpdating(true);
+    try {
+      await api.updateDistrictStatus(district.id, 'selected');
+      setDistrict((prev) => (prev ? { ...prev, status: 'selected' } : prev));
+      showToast(`「${district.name}」をロケ地に決定しました`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'ロケ決定に失敗しました', 'error');
+    } finally {
+      setStatusUpdating(false);
+    }
+  };
+
   const handleLocateMe = () => {
     const map = mapRef.current;
     if (!map) return;
@@ -741,6 +781,36 @@ export function WalkMapPage() {
               )}
               <span className="hidden sm:inline">GeoJSON</span>
             </button>
+
+            {/* Issue #6: 未ロケ街区を手動でロケ決定にするボタン（unvisited 時のみ） */}
+            {district.status === 'unvisited' && (
+              <button
+                type="button"
+                onClick={handleMarkSelected}
+                disabled={statusUpdating}
+                className="inline-flex h-9 items-center gap-1 rounded-xl bg-red-500 px-2.5 text-xs font-extrabold text-white shadow-sm transition hover:bg-red-600 active:scale-[0.98] disabled:opacity-60 sm:px-3"
+                aria-label="ロケ地に決定する"
+                title="この街区をロケ決定済みにする"
+              >
+                <Flag className="h-3.5 w-3.5" />
+                <span>ロケ決定</span>
+              </button>
+            )}
+
+            {/* Issue #6: ロケ決定取消ボタン（selected 時のみ） */}
+            {district.status === 'selected' && (
+              <button
+                type="button"
+                onClick={handleCancelSelected}
+                disabled={statusUpdating}
+                className="inline-flex h-9 items-center gap-1 rounded-xl border border-red-200 bg-red-50 px-2.5 text-xs font-bold text-red-700 shadow-sm transition hover:bg-red-100 active:scale-[0.98] disabled:opacity-60 sm:px-3"
+                aria-label="ロケ決定を取り消す"
+                title="決定済みを取り消して未ロケに戻す"
+              >
+                <Undo2 className="h-3.5 w-3.5" />
+                <span>決定取消</span>
+              </button>
+            )}
 
             {/* ロケ完了 / ロケ再開ボタン */}
             <button
@@ -928,6 +998,7 @@ export function WalkMapPage() {
         open={dialogState.open}
         mode={dialogState.mode}
         readOnly={isCompleted}
+        projectId={district.projectId}
         lat={dialogState.lat}
         lng={dialogState.lng}
         initialAddress={dialogState.initialAddress}

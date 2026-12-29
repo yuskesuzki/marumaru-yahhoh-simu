@@ -7,6 +7,7 @@ import type {
   ProjectDetail,
   ProjectSummary,
   ResetProjectResponse,
+  ReverseGeocodeResult,
   SpotItem,
 } from '../../shared/types';
 
@@ -140,6 +141,17 @@ export const api = {
 
   async downloadDistrictGeoJson(districtId: number, fallbackFilename: string): Promise<void> {
     await downloadGeoJson(`/api/districts/${districtId}/export/geojson`, fallbackFilename);
+  },
+
+  reverseGeocode(lat: number, lng: number, projectId?: number): Promise<ReverseGeocodeResult> {
+    const params = new URLSearchParams({
+      lat: String(lat),
+      lng: String(lng),
+    });
+    if (projectId !== undefined && Number.isInteger(projectId) && projectId > 0) {
+      params.set('projectId', String(projectId));
+    }
+    return request<ReverseGeocodeResult>(`/api/reverse-geocode?${params}`);
   },
 };
 

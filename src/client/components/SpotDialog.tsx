@@ -1,11 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Camera, MapPin, Move, Phone, Trash2, X } from 'lucide-react';
-import type { SpotItem, SpotPhoto } from '../../shared/types';
+import { Camera, Loader2, LocateFixed, MapPin, Move, Phone, Trash2, X } from 'lucide-react';
+import type { ReverseGeocodeResult, SpotItem, SpotPhoto } from '../../shared/types';
+import { api } from '../api/client';
+import { useToast } from './Toast';
 
 interface Props {
   open: boolean;
   mode: 'create' | 'edit';
   readOnly: boolean;
+  projectId?: number;
   lat: number;
   lng: number;
   initialAddress?: string;
@@ -20,6 +23,7 @@ export function SpotDialog({
   open,
   mode,
   readOnly,
+  projectId,
   lat,
   lng,
   initialAddress,
@@ -29,6 +33,7 @@ export function SpotDialog({
   onDelete,
   onStartMove,
 }: Props) {
+  const { showToast } = useToast();
   const [name, setName] = useState('');
   const [address, setAddress] = useState('');
   const [phone, setPhone] = useState('');
@@ -37,6 +42,9 @@ export function SpotDialog({
   const [deletePhotoIds, setDeletePhotoIds] = useState<number[]>([]);
   const [newFiles, setNewFiles] = useState<File[]>([]);
   const [submitting, setSubmitting] = useState(false);
+  const [reverseGeocoding, setReverseGeocoding] = useState(false);
+  const [pendingAddressOverwrite, setPendingAddressOverwrite] =
+    useState<ReverseGeocodeResult | null>(null);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [zoomPhotoUrl, setZoomPhotoUrl] = useState<string | null>(null);
@@ -51,6 +59,8 @@ export function SpotDialog({
     setExistingPhotos(spot?.photos ?? []);
     setDeletePhotoIds([]);
     setNewFiles([]);
+    setReverseGeocoding(false);
+    setPendingAddressOverwrite(null);
     setConfirmingDelete(false);
     setError(null);
     setZoomPhotoUrl(null);
@@ -126,6 +136,37 @@ export function SpotDialog({
     }
   };
 
+  const applyReverseGeocodeResult = (result: ReverseGeocodeResult) => {
+    setAddress(result.address);
+    setPendingAddressOverwrite(null);
+    const sourceLabel =
+      result.source === 'polygon' ? '街区ポリゴンから' : '逆ジオコーディングで';
+    showToast(`${sourceLabel}住所を取得しました`, 'success');
+  };
+
+  const handleReverseGeocode = async () => {
+    if (readOnly || reverseGeocoding || submitting) return;
+    setError(null);
+    setPendingAddressOverwrite(null);
+    setReverseGeocoding(true);
+    try {
+      const result = await api.reverseGeocode(lat, lng, projectId);
+      const current = address.trim();
+      if (!current) {
+        applyReverseGeocodeResult(result);
+      } else if (current === result.address) {
+        showToast('現在の住所と同じ結果でした', 'info');
+      } else {
+        setPendingAddressOverwrite(result);
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '住所の取得に失敗しました。';
+      setError(message);
+    } finally {
+      setReverseGeocoding(false);
+    }
+  };
+
   return (
     <>
       <div
@@ -166,20 +207,69 @@ export function SpotDialog({
                 </div>
               )}
 
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-xs text-slate-400">
-                  緯度 {lat.toFixed(6)} / 経度 {lng.toFixed(6)}
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs text-slate-400">
+                    緯度 {lat.toFixed(6)} / 経度 {lng.toFixed(6)}
+                  </div>
+                  {!readOnly && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={handleReverseGeocode}
+                        disabled={reverseGeocoding || submitting}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-orange-200 bg-orange-50 px-2.5 py-1.5 text-xs font-bold text-orange-700 transition hover:bg-orange-100 disabled:opacity-50"
+                      >
+                        {reverseGeocoding ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <LocateFixed className="h-3.5 w-3.5" />
+                        )}
+                        緯度経度から住所取得
+                      </button>
+                      {mode === 'edit' && spot && onStartMove && (
+                        <button
+                          type="button"
+                          onClick={() => onStartMove(spot)}
+                          disabled={submitting}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-xs font-bold text-blue-700 transition hover:bg-blue-100 disabled:opacity-50"
+                        >
+                          <Move className="h-3.5 w-3.5" />
+                          地図上で位置を微調整
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
-                {mode === 'edit' && !readOnly && spot && onStartMove && (
-                  <button
-                    type="button"
-                    onClick={() => onStartMove(spot)}
-                    disabled={submitting}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-xs font-bold text-blue-700 transition hover:bg-blue-100 disabled:opacity-50"
-                  >
-                    <Move className="h-3.5 w-3.5" />
-                    地図上で位置を微調整
-                  </button>
+
+                {pendingAddressOverwrite && (
+                  <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+                    <p className="font-bold">
+                      取得した住所「{pendingAddressOverwrite.address}」で上書きしますか？
+                    </p>
+                    <p className="mt-0.5 text-[11px] text-amber-700">
+                      取得元:{' '}
+                      {pendingAddressOverwrite.source === 'polygon'
+                        ? '街区ポリゴンデータ'
+                        : 'Geolonia 逆ジオコーダー'}
+                    </p>
+                    <div className="mt-2 flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setPendingAddressOverwrite(null)}
+                        className="h-8 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                      >
+                        キャンセル
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => applyReverseGeocodeResult(pendingAddressOverwrite)}
+                        className="h-8 rounded-lg bg-orange-500 px-3 text-xs font-bold text-white hover:bg-orange-600"
+                      >
+                        上書きする
+                      </button>
+                    </div>
+                  </div>
                 )}
               </div>
 

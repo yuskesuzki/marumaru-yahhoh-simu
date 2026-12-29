@@ -16,6 +16,7 @@
     "fetch:municipalities": "tsx scripts/fetch-municipalities.ts"
   },
   "dependencies": {
+    "@geolonia/open-reverse-geocoder": "^0.1.0",
     "@hono/node-server": "^1.14.0",
     "hono": "^4.7.0",
     "lucide-react": "^0.487.0",

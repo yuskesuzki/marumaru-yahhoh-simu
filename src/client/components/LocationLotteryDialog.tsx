@@ -9,15 +9,23 @@ interface Props {
   districts: DistrictSummary[];
   onClose: () => void;
   onConfirm: (district: DistrictSummary) => Promise<void>;
+  onCancelSelected: (district: DistrictSummary) => Promise<void>;
 }
 
 const SHUFFLE_CLASSES = ['shuffle-a', 'shuffle-b', 'shuffle-c', 'shuffle-d', 'shuffle-e'];
 
-export function LocationLotteryDialog({ open, districts, onClose, onConfirm }: Props) {
+export function LocationLotteryDialog({
+  open,
+  districts,
+  onClose,
+  onConfirm,
+  onCancelSelected,
+}: Props) {
   const [phase, setPhase] = useState<LotteryPhase>('idle');
   const [picked, setPicked] = useState<DistrictSummary | null>(null);
   const [flipped, setFlipped] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [cancelingId, setCancelingId] = useState<number | null>(null);
 
   const unvisitedDistricts = useMemo(
     () => districts.filter((d) => d.status === 'unvisited'),
@@ -71,6 +79,16 @@ export function LocationLotteryDialog({ open, districts, onClose, onConfirm }: P
       setFlipped(false);
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleCancelSelectedClick = async (district: DistrictSummary) => {
+    if (cancelingId !== null || submitting) return;
+    setCancelingId(district.id);
+    try {
+      await onCancelSelected(district);
+    } finally {
+      setCancelingId(null);
     }
   };
 
@@ -263,9 +281,19 @@ export function LocationLotteryDialog({ open, districts, onClose, onConfirm }: P
                   {selectedDistricts.map((d) => (
                     <span
                       key={d.id}
-                      className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1 text-xs font-semibold text-red-800"
+                      className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50 py-1 pl-2.5 pr-1 text-xs font-semibold text-red-800"
                     >
-                      {d.name}
+                      <span>{d.name}</span>
+                      <button
+                        type="button"
+                        onClick={() => handleCancelSelectedClick(d)}
+                        disabled={cancelingId !== null || submitting}
+                        className="rounded p-0.5 text-red-600 transition hover:bg-red-200/70 hover:text-red-900 disabled:opacity-40"
+                        aria-label={`${d.name}のロケ決定を取り消す`}
+                        title="決定を取り消す"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
                     </span>
                   ))}
                 </div>

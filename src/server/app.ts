@@ -5,9 +5,11 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import type { MunicipalityMaster } from '../shared/types.js';
 import type { LoaFetcher } from './loa.js';
+import type { ExternalReverseGeocoder } from './reverse-geocode.js';
 import { createDistrictsRoute } from './routes/districts.js';
 import { createMunicipalitiesRoute } from './routes/municipalities.js';
 import { createProjectsRoute } from './routes/projects.js';
+import { createReverseGeocodeRoute } from './routes/reverse-geocode.js';
 import { createDistrictSpotsRoute, createSpotsRoute } from './routes/spots.js';
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -33,10 +35,11 @@ export interface CreateAppOptions {
   uploadsDir: string;
   staticDir?: string;
   loaFetcher?: LoaFetcher;
+  externalReverseGeocoder?: ExternalReverseGeocoder;
 }
 
 export function createApp(opts: CreateAppOptions) {
-  const { db, municipalities, uploadsDir, staticDir, loaFetcher } = opts;
+  const { db, municipalities, uploadsDir, staticDir, loaFetcher, externalReverseGeocoder } = opts;
   const app = new Hono();
 
   app.use('/api/*', cors());
@@ -50,6 +53,7 @@ export function createApp(opts: CreateAppOptions) {
   app.route('/api/districts', createDistrictsRoute(db));
   app.route('/api/districts', createDistrictSpotsRoute(db, uploadsDir));
   app.route('/api/spots', createSpotsRoute(db, uploadsDir));
+  app.route('/api/reverse-geocode', createReverseGeocodeRoute(db, externalReverseGeocoder));
 
   // アップロード画像配信（パストラバーサル防止）
   app.get('/uploads/:filename', async (c) => {

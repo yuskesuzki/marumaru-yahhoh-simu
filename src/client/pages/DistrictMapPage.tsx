@@ -4,6 +4,7 @@ import {
   AlertCircle,
   ArrowLeft,
   Download,
+  Flag,
   List,
   Loader2,
   MapPin,
@@ -11,6 +12,7 @@ import {
   RotateCcw,
   Search,
   Sparkles,
+  Undo2,
   X,
 } from 'lucide-react';
 import type { DistrictStatus, DistrictSummary, ProjectDetail } from '../../shared/types';
@@ -38,6 +40,7 @@ export function DistrictMapPage() {
   const [drawerFilter, setDrawerFilter] = useState<FilterStatus>('all');
   const [reloading, setReloading] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [updatingDistrictId, setUpdatingDistrictId] = useState<number | null>(null);
   const [lastSelectedId, setLastSelectedId] = useState<number | null>(null);
 
   const fetchProject = useCallback(async (silent = false) => {
@@ -85,6 +88,38 @@ export function DistrictMapPage() {
       await fetchProject(true);
     } catch (err) {
       showToast(err instanceof Error ? err.message : '更新に失敗しました', 'error');
+    }
+  };
+
+  // Issue #6: ロケ決定済みを取り消して未ロケに戻す
+  const handleCancelSelected = async (district: DistrictSummary) => {
+    if (updatingDistrictId !== null) return;
+    setUpdatingDistrictId(district.id);
+    try {
+      await api.updateDistrictStatus(district.id, 'unvisited');
+      setLastSelectedId((prev) => (prev === district.id ? null : prev));
+      showToast(`「${district.name}」のロケ決定を取り消しました`, 'success');
+      await fetchProject(true);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '決定取消に失敗しました', 'error');
+    } finally {
+      setUpdatingDistrictId(null);
+    }
+  };
+
+  // Issue #6: 未ロケ街区を手動で「ロケ決定」状態にする
+  const handleManualSelect = async (district: DistrictSummary) => {
+    if (updatingDistrictId !== null) return;
+    setUpdatingDistrictId(district.id);
+    try {
+      await api.updateDistrictStatus(district.id, 'selected');
+      setLastSelectedId(district.id);
+      showToast(`「${district.name}」をロケ地に決定しました`, 'success');
+      await fetchProject(true);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'ロケ決定に失敗しました', 'error');
+    } finally {
+      setUpdatingDistrictId(null);
     }
   };
 
@@ -409,11 +444,11 @@ export function DistrictMapPage() {
                         ? { label: '決定済', cls: 'bg-red-100 text-red-800' }
                         : { label: '未ロケ', cls: 'bg-slate-100 text-slate-600' };
                   return (
-                    <li key={d.id}>
+                    <li key={d.id} className="flex items-center">
                       <button
                         type="button"
                         onClick={() => handleDistrictClick(d)}
-                        className="flex w-full items-center justify-between gap-2 px-4 py-3 text-left transition hover:bg-orange-50"
+                        className="flex min-w-0 flex-1 items-center justify-between gap-2 px-4 py-3 text-left transition hover:bg-orange-50"
                       >
                         <div className="min-w-0">
                           <p className="truncate text-sm font-bold text-slate-900">{d.name}</p>
@@ -428,6 +463,32 @@ export function DistrictMapPage() {
                           {badge.label}
                         </span>
                       </button>
+                      {d.status === 'unvisited' && (
+                        <button
+                          type="button"
+                          onClick={() => handleManualSelect(d)}
+                          disabled={updatingDistrictId === d.id}
+                          className="mr-3 inline-flex shrink-0 items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-[11px] font-bold text-red-700 transition hover:bg-red-100 disabled:opacity-50"
+                          aria-label={`${d.name}をロケ地に決定する`}
+                          title="この街区をロケ決定済みにする"
+                        >
+                          <Flag className="h-3 w-3" />
+                          決定
+                        </button>
+                      )}
+                      {d.status === 'selected' && (
+                        <button
+                          type="button"
+                          onClick={() => handleCancelSelected(d)}
+                          disabled={updatingDistrictId === d.id}
+                          className="mr-3 inline-flex shrink-0 items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-[11px] font-bold text-red-700 transition hover:bg-red-100 disabled:opacity-50"
+                          aria-label={`${d.name}のロケ決定を取り消す`}
+                          title="決定を取り消して未ロケに戻す"
+                        >
+                          <Undo2 className="h-3 w-3" />
+                          取消
+                        </button>
+                      )}
                     </li>
                   );
                 })
@@ -443,6 +504,7 @@ export function DistrictMapPage() {
         districts={project.districts}
         onClose={() => setLotteryOpen(false)}
         onConfirm={handleConfirmLottery}
+        onCancelSelected={handleCancelSelected}
       />
 
       {/* ロケ地リセット確認ダイアログ */}

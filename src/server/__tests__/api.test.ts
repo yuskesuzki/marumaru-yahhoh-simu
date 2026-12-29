@@ -9,12 +9,14 @@ import type {
   MunicipalityMaster,
   ProjectDetail,
   ProjectSummary,
+  ReverseGeocodeResult,
   SpotItem,
 } from '../../shared/types.js';
 import { createApp } from '../app.js';
 import { createDatabase, type AppDatabase } from '../db.js';
 import type { ExportFeatureCollection } from '../geojson.js';
 import type { LoaFetcher } from '../loa.js';
+import { pointInGeometry, type ExternalReverseGeocoder } from '../reverse-geocode.js';
 
 const TEST_MUNICIPALITIES: MunicipalityMaster[] = [
   {
@@ -115,6 +117,19 @@ describe('◯◯ヤッホー API 統合テスト', () => {
   let uploadsDir: string;
   let app: ReturnType<typeof createApp>;
 
+  const mockExternalReverseGeocoder: ExternalReverseGeocoder = async (lat, lng) => {
+    if (Math.abs(lat - 35.6809591) < 0.01 && Math.abs(lng - 139.7673068) < 0.01) {
+      return {
+        address: '東京都千代田区',
+        prefecture: '東京都',
+        municipality: '千代田区',
+        town: '',
+        source: 'open-reverse-geocoder',
+      };
+    }
+    return null;
+  };
+
   beforeEach(async () => {
     uploadsDir = await fs.mkdtemp(path.join(os.tmpdir(), 'yahhoh-test-'));
     db = createDatabase(':memory:');
@@ -123,6 +138,7 @@ describe('◯◯ヤッホー API 統合テスト', () => {
       municipalities: TEST_MUNICIPALITIES,
       uploadsDir,
       loaFetcher: mockLoaFetcher,
+      externalReverseGeocoder: mockExternalReverseGeocoder,
     });
   });
 
@@ -482,5 +498,102 @@ describe('◯◯ヤッホー API 統合テスト', () => {
       body: JSON.stringify({ lat: 35.861, lng: 139.961 }),
     });
     expect(blockedMove.status).toBe(400);
+  });
+
+  it('pointInGeometry は通常ポリゴンおよび穴あきポリゴンを正しく判定する (#5)', () => {
+    const polygonWithHole = {
+      type: 'Polygon' as const,
+      coordinates: [
+        [
+          [0, 0],
+          [10, 0],
+          [10, 10],
+          [0, 10],
+          [0, 0],
+        ],
+        [
+          [3, 3],
+          [7, 3],
+          [7, 7],
+          [3, 7],
+          [3, 3],
+        ],
+      ],
+    };
+    expect(pointInGeometry(1, 1, polygonWithHole)).toBe(true);
+    expect(pointInGeometry(5, 5, polygonWithHole)).toBe(false);
+    expect(pointInGeometry(12, 5, polygonWithHole)).toBe(false);
+  });
+
+  it('逆ジオコーディングAPIとロケ決定取り消し (#5, #6)', async () => {
+    const createRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ loaUri: TEST_MUNICIPALITIES[0].loaUri }),
+    });
+    const project = ((await createRes.json()) as { project: ProjectSummary }).project;
+    const loaded = await waitForProjectReady(app, project.id);
+    const district = loaded.districts[0]; // あけぼの [139.96..139.97, 35.86..35.87]
+
+    // 不正パラメータ -> 400
+    const badRes = await app.request('/api/reverse-geocode?lat=abc&lng=139.96');
+    expect(badRes.status).toBe(400);
+
+    // 保有ポリゴン内 -> source: 'polygon' で町名まで返る
+    const polyRes = await app.request(
+      `/api/reverse-geocode?lat=35.865&lng=139.965&projectId=${project.id}`
+    );
+    expect(polyRes.status).toBe(200);
+    const polyBody = (await polyRes.json()) as ReverseGeocodeResult;
+    expect(polyBody).toEqual({
+      address: '千葉県柏市あけぼの',
+      prefecture: '千葉県',
+      municipality: '柏市',
+      town: 'あけぼの',
+      source: 'polygon',
+    });
+
+    // 保有ポリゴン外 -> open-reverse-geocoder フォールバック
+    const extRes = await app.request(
+      `/api/reverse-geocode?lat=35.6809591&lng=139.7673068&projectId=${project.id}`
+    );
+    expect(extRes.status).toBe(200);
+    const extBody = (await extRes.json()) as ReverseGeocodeResult;
+    expect(extBody).toEqual({
+      address: '東京都千代田区',
+      prefecture: '東京都',
+      municipality: '千代田区',
+      town: '',
+      source: 'open-reverse-geocoder',
+    });
+
+    // 該当なし -> 404
+    const notFoundRes = await app.request('/api/reverse-geocode?lat=0&lng=0');
+    expect(notFoundRes.status).toBe(404);
+
+    // ロケ決定 -> 決定取消 (selected -> unvisited) と集計更新の確認 (#6)
+    await app.request(`/api/districts/${district.id}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'selected' }),
+    });
+    const afterSelect = (await (
+      await app.request(`/api/projects/${project.id}`)
+    ).json()) as ProjectDetail;
+    expect(afterSelect.selectedDistricts).toBe(1);
+    expect(afterSelect.unvisitedDistricts).toBe(1);
+
+    const cancelRes = await app.request(`/api/districts/${district.id}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'unvisited' }),
+    });
+    expect(cancelRes.status).toBe(200);
+    const afterCancel = (await (
+      await app.request(`/api/projects/${project.id}`)
+    ).json()) as ProjectDetail;
+    expect(afterCancel.selectedDistricts).toBe(0);
+    expect(afterCancel.unvisitedDistricts).toBe(2);
+    expect(afterCancel.districts.find((d) => d.id === district.id)?.status).toBe('unvisited');
   });
 });
