@@ -157,7 +157,7 @@ export function LocationLotteryDialog({
                           <div className="flex h-full flex-col items-center justify-center p-3 text-center text-white">
                             <div className="rounded-xl border-2 border-white/70 bg-red-800/80 px-3 py-2 shadow-inner">
                               <div className="text-[11px] font-bold tracking-widest opacity-90">
-                                YAHOO!
+                                YAHHO!
                               </div>
                               <div className="mt-0.5 text-xl font-black">
                                 {unvisitedDistricts.length}
@@ -205,7 +205,7 @@ export function LocationLotteryDialog({
                       <div className="card-face card-face-back flex flex-col items-center justify-between rounded-2xl border-4 border-red-500 bg-gradient-to-b from-white to-amber-50 p-4 shadow-2xl">
                         <div className="flex w-full items-center justify-between text-xs font-black text-red-600">
                           <span>♥ LOC</span>
-                          <span>YAHOO!</span>
+                          <span>YAHHO!</span>
                         </div>
                         <div className="my-auto flex flex-col items-center text-center">
                           <span className="mb-1.5 rounded-full bg-red-100 px-2.5 py-0.5 text-[11px] font-bold text-red-700">
@@ -216,7 +216,7 @@ export function LocationLotteryDialog({
                           </p>
                         </div>
                         <div className="flex w-full items-center justify-between text-xs font-black text-red-600">
-                          <span>YAHOO!</span>
+                          <span>YAHHO!</span>
                           <span>LOC ♥</span>
                         </div>
                       </div>
