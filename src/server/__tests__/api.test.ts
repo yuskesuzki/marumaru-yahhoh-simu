@@ -14,8 +14,9 @@ import type {
 } from '../../shared/types.js';
 import { createApp } from '../app.js';
 import { createDatabase, type AppDatabase } from '../db.js';
+import { dissolveGeometry } from '../dissolve.js';
 import type { ExportFeatureCollection } from '../geojson.js';
-import type { LoaFetcher } from '../loa.js';
+import { isSubAreaCandidate, type LoaFetcher } from '../loa.js';
 import { pointInGeometry, type ExternalReverseGeocoder } from '../reverse-geocode.js';
 
 const TEST_MUNICIPALITIES: MunicipalityMaster[] = [
@@ -82,6 +83,17 @@ const mockLoaFetcher: LoaFetcher = {
     return ['https://uedayou.net/loa/千葉県千葉市中央区旭町'];
   },
   async fetchDistrictGeoJson(townUri: string): Promise<GeoJsonFeature | null> {
+    if (townUri.endsWith('あけぼの1丁目')) {
+      return {
+        ...makeSquareFeature(townUri, 'あけぼの', '千葉県柏市あけぼの1丁目', 139.96, 35.86),
+        properties: {
+          uri: townUri,
+          town: 'あけぼの',
+          chome: '1',
+          notation: '千葉県柏市あけぼの1丁目',
+        },
+      };
+    }
     if (townUri.endsWith('あけぼの')) {
       return makeSquareFeature(townUri, 'あけぼの', '千葉県柏市あけぼの', 139.96, 35.86);
     }
@@ -92,6 +104,15 @@ const mockLoaFetcher: LoaFetcher = {
       return makeSquareFeature(townUri, '歌舞伎町', '東京都新宿区歌舞伎町', 139.70, 35.69);
     }
     return makeSquareFeature(townUri, '旭町', '千葉県千葉市中央区旭町', 140.13, 35.60);
+  },
+  async fetchSubAreaUris(townUri: string): Promise<string[]> {
+    if (townUri.endsWith('あけぼの')) {
+      return [
+        'https://uedayou.net/loa/千葉県柏市あけぼの1丁目',
+        'https://uedayou.net/loa/千葉県柏市あけぼの1', // 番地は除外されるはず
+      ];
+    }
+    return [];
   },
 };
 
@@ -539,17 +560,17 @@ describe('◯◯ヤッホー API 統合テスト', () => {
     const badRes = await app.request('/api/reverse-geocode?lat=abc&lng=139.96');
     expect(badRes.status).toBe(400);
 
-    // 保有ポリゴン内 -> source: 'polygon' で町名まで返る
+    // 保有ポリゴン内 -> 丁目サブポリゴンが展開され source: 'polygon' で丁目まで返る
     const polyRes = await app.request(
       `/api/reverse-geocode?lat=35.865&lng=139.965&projectId=${project.id}`
     );
     expect(polyRes.status).toBe(200);
     const polyBody = (await polyRes.json()) as ReverseGeocodeResult;
     expect(polyBody).toEqual({
-      address: '千葉県柏市あけぼの',
+      address: '千葉県柏市あけぼの1丁目',
       prefecture: '千葉県',
       municipality: '柏市',
-      town: 'あけぼの',
+      town: 'あけぼの1丁目',
       source: 'polygon',
     });
 
@@ -595,5 +616,110 @@ describe('◯◯ヤッホー API 統合テスト', () => {
     expect(afterCancel.selectedDistricts).toBe(0);
     expect(afterCancel.unvisitedDistricts).toBe(2);
     expect(afterCancel.districts.find((d) => d.id === district.id)?.status).toBe('unvisited');
+  });
+
+  it('isSubAreaCandidate は丁目・小字のみを通し、番地・数字のみを除外する (#8)', () => {
+    expect(isSubAreaCandidate('東京都練馬区三原台', '東京都練馬区三原台1丁目')).toBe(true);
+    expect(isSubAreaCandidate('北海道旭川市1条通', '北海道旭川市1条通12丁目')).toBe(true);
+    expect(isSubAreaCandidate('千葉県柏市あかね町', '千葉県柏市あかね町1')).toBe(false);
+    expect(isSubAreaCandidate('東京都練馬区三原台', '東京都練馬区三原台1番地')).toBe(false);
+    expect(isSubAreaCandidate('東京都練馬区三原台', '東京都練馬区三原台3号')).toBe(false);
+    expect(isSubAreaCandidate('東京都練馬区三原台', '東京都練馬区三原台無番地')).toBe(false);
+    expect(isSubAreaCandidate('東京都練馬区三原台', '東京都練馬区三原台')).toBe(false);
+  });
+
+  it('丁目サブポリゴンの展開・GeoJSON出力・PDF出力 (#8, #9)', async () => {
+    const createRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ loaUri: TEST_MUNICIPALITIES[0].loaUri }),
+    });
+    const project = ((await createRes.json()) as { project: ProjectSummary }).project;
+    const loaded = await waitForProjectReady(app, project.id);
+    const akebono = loaded.districts.find((d) => d.name === 'あけぼの')!;
+
+    // GET /api/districts/:id で丁目サブポリゴンがオンデマンド取得される（番地 "あけぼの1" は除外）
+    const distRes = await app.request(`/api/districts/${akebono.id}`);
+    expect(distRes.status).toBe(200);
+    const distBody = (await distRes.json()) as DistrictDetail;
+    expect(distBody.subpolygons).toHaveLength(1);
+    expect(distBody.subpolygons[0].fullName).toBe('千葉県柏市あけぼの1丁目');
+
+    // GeoJSON エクスポートに featureType: 'subdistrict' が含まれる
+    const geoRes = await app.request(`/api/projects/${project.id}/export/geojson`);
+    expect(geoRes.status).toBe(200);
+    const geo = (await geoRes.json()) as ExportFeatureCollection;
+    const subFeatures = geo.features.filter((f) => f.properties.featureType === 'subdistrict');
+    expect(subFeatures).toHaveLength(1);
+    expect(subFeatures[0].properties.fullName).toBe('千葉県柏市あけぼの1丁目');
+
+    // PDF 出力 (1x1)
+    const pdf1Res = await app.request(
+      `/api/projects/${project.id}/export/pdf?paperSize=A4&orientation=auto&grid=1x1&includeIndex=false`
+    );
+    expect(pdf1Res.status).toBe(200);
+    expect(pdf1Res.headers.get('content-type')).toBe('application/pdf');
+    expect(pdf1Res.headers.get('content-disposition')).toContain(`project-${project.id}-map.pdf`);
+    const pdf1Buf = Buffer.from(await pdf1Res.arrayBuffer());
+    expect(pdf1Buf.subarray(0, 5).toString()).toBe('%PDF-');
+    expect(pdf1Buf.length).toBeGreaterThan(1000);
+
+    // PDF 出力 (2x2 + 全体索引図)
+    const pdf2Res = await app.request(
+      `/api/projects/${project.id}/export/pdf?paperSize=A3&orientation=landscape&grid=2x2&includeIndex=true`
+    );
+    expect(pdf2Res.status).toBe(200);
+    expect(pdf2Res.headers.get('content-type')).toBe('application/pdf');
+    const pdf2Buf = Buffer.from(await pdf2Res.arrayBuffer());
+    expect(pdf2Buf.subarray(0, 5).toString()).toBe('%PDF-');
+    expect(pdf2Buf.length).toBeGreaterThan(1000);
+  });
+
+  it('dissolveGeometry と既存未ディゾルブ街区の自動結合', async () => {
+    // 隣接する2矩形の MultiPolygon -> 1つの Polygon に結合される
+    const adjacent = {
+      type: 'MultiPolygon' as const,
+      coordinates: [
+        [[[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]]],
+        [[[1, 0], [2, 0], [2, 1], [1, 1], [1, 0]]],
+      ],
+    };
+    const merged = dissolveGeometry(adjacent);
+    expect(merged.type).toBe('Polygon');
+
+    // 離れた2矩形（飛地） -> MultiPolygon のまま維持される
+    const disjoint = {
+      type: 'MultiPolygon' as const,
+      coordinates: [
+        [[[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]]],
+        [[[5, 5], [6, 5], [6, 6], [5, 6], [5, 5]]],
+      ],
+    };
+    const kept = dissolveGeometry(disjoint);
+    expect(kept.type).toBe('MultiPolygon');
+    expect((kept.coordinates as number[][][][]).length).toBe(2);
+
+    // 既存 DB に dissolved = 0 の MultiPolygon を直接挿入 -> GET /api/projects/:id で自動結合される
+    const createRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ loaUri: TEST_MUNICIPALITIES[0].loaUri }),
+    });
+    const project = ((await createRes.json()) as { project: ProjectSummary }).project;
+    await waitForProjectReady(app, project.id);
+
+    db.raw
+      .prepare(
+        `UPDATE districts SET geojson = ?, center_lat = 0, center_lng = 0, dissolved = 0 WHERE project_id = ? AND name = 'あけぼの'`
+      )
+      .run(JSON.stringify(adjacent), project.id);
+
+    const afterRes = await app.request(`/api/projects/${project.id}`);
+    expect(afterRes.status).toBe(200);
+    const afterDetail = (await afterRes.json()) as ProjectDetail;
+    const akebono = afterDetail.districts.find((d) => d.name === 'あけぼの')!;
+    expect(akebono.geojson.type).toBe('Polygon');
+    expect(akebono.centerLng).toBeCloseTo(1, 5);
+    expect(akebono.centerLat).toBeCloseTo(0.5, 5);
   });
 });

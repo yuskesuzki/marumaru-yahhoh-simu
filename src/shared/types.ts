@@ -94,6 +94,18 @@ export interface ProjectDetail extends ProjectSummary {
   districts: DistrictSummary[];
 }
 
+export interface DistrictSubpolygon {
+  id: number;
+  districtId: number;
+  name: string;
+  fullName: string;
+  loaUri: string;
+  geojson: GeoJsonGeometry;
+  centerLat: number;
+  centerLng: number;
+  bbox: BBox;
+}
+
 export interface DistrictDetail {
   id: number;
   projectId: number;
@@ -109,6 +121,7 @@ export interface DistrictDetail {
   centerLng: number;
   bbox: BBox;
   spots: SpotItem[];
+  subpolygons: DistrictSubpolygon[];
   updatedAt: string;
 }
 
@@ -133,4 +146,15 @@ export interface ReverseGeocodeResult {
   municipality: string;
   town: string;
   source: 'polygon' | 'open-reverse-geocoder';
+}
+
+export type PdfPaperSize = 'A4' | 'A3';
+export type PdfOrientation = 'auto' | 'portrait' | 'landscape';
+export type PdfGridOption = 'auto' | '1x1' | '2x2' | '3x3' | '4x4';
+
+export interface PdfExportOptions {
+  paperSize: PdfPaperSize;
+  orientation: PdfOrientation;
+  grid: PdfGridOption;
+  includeIndex: boolean;
 }

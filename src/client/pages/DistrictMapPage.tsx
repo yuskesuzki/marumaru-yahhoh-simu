@@ -3,11 +3,13 @@ import { useNavigate, useParams } from 'react-router-dom';
 import {
   AlertCircle,
   ArrowLeft,
+  Crosshair,
   Download,
   Flag,
   List,
   Loader2,
   MapPin,
+  Printer,
   RefreshCw,
   RotateCcw,
   Search,
@@ -15,10 +17,16 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
-import type { DistrictStatus, DistrictSummary, ProjectDetail } from '../../shared/types';
+import type {
+  DistrictStatus,
+  DistrictSummary,
+  PdfExportOptions,
+  ProjectDetail,
+} from '../../shared/types';
 import { api } from '../api/client';
 import { DistrictSvgMap } from '../components/DistrictSvgMap';
 import { LocationLotteryDialog } from '../components/LocationLotteryDialog';
+import { PdfExportDialog } from '../components/PdfExportDialog';
 import { ResetConfirmDialog } from '../components/ResetConfirmDialog';
 import { useToast } from '../components/Toast';
 
@@ -35,6 +43,7 @@ export function DistrictMapPage() {
   const [error, setError] = useState<string | null>(null);
   const [lotteryOpen, setLotteryOpen] = useState(false);
   const [resetOpen, setResetOpen] = useState(false);
+  const [pdfDialogOpen, setPdfDialogOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerSearch, setDrawerSearch] = useState('');
   const [drawerFilter, setDrawerFilter] = useState<FilterStatus>('all');
@@ -42,6 +51,7 @@ export function DistrictMapPage() {
   const [exporting, setExporting] = useState(false);
   const [updatingDistrictId, setUpdatingDistrictId] = useState<number | null>(null);
   const [lastSelectedId, setLastSelectedId] = useState<number | null>(null);
+  const [focusTarget, setFocusTarget] = useState<{ id: number; seq: number } | null>(null);
 
   const fetchProject = useCallback(async (silent = false) => {
     if (!Number.isInteger(numericId) || numericId <= 0) {
@@ -170,6 +180,22 @@ export function DistrictMapPage() {
     }
   };
 
+  const handleExportPdf = async (options: PdfExportOptions) => {
+    if (!project) return;
+    try {
+      await api.downloadProjectPdf(project.id, options, `${project.name}_街区地図.pdf`);
+      showToast(`「${project.name}」の印刷用PDFを出力しました`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'PDF出力に失敗しました', 'error');
+      throw err;
+    }
+  };
+
+  const handleFocusDistrict = (district: DistrictSummary) => {
+    setDrawerOpen(false);
+    setFocusTarget((prev) => ({ id: district.id, seq: (prev?.seq ?? 0) + 1 }));
+  };
+
   const filteredDistricts = useMemo(() => {
     if (!project) return [];
     const q = drawerSearch.trim().toLowerCase();
@@ -290,6 +316,15 @@ export function DistrictMapPage() {
                 )}
                 <span>GeoJSON<span className="hidden sm:inline">出力</span></span>
               </button>
+              <button
+                type="button"
+                onClick={() => setPdfDialogOpen(true)}
+                className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 text-xs font-bold text-slate-700 transition hover:bg-slate-100 sm:px-3.5 sm:text-sm"
+                title="印刷用PDFファイルを出力"
+              >
+                <Printer className="h-4 w-4" />
+                <span>PDF<span className="hidden sm:inline">印刷</span></span>
+              </button>
             </div>
 
             {/* 凡例（PC向け） */}
@@ -366,6 +401,8 @@ export function DistrictMapPage() {
             districts={project.districts}
             onDistrictClick={handleDistrictClick}
             highlightedDistrictId={lastSelectedId}
+            focusDistrictId={focusTarget?.id ?? null}
+            focusRequestSeq={focusTarget?.seq ?? 0}
           />
         )}
       </main>
@@ -463,6 +500,15 @@ export function DistrictMapPage() {
                           {badge.label}
                         </span>
                       </button>
+                      <button
+                        type="button"
+                        onClick={() => handleFocusDistrict(d)}
+                        className="mr-1.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-slate-600 transition hover:border-orange-300 hover:bg-orange-50 hover:text-orange-700"
+                        aria-label={`${d.name}を地図で拡大表示`}
+                        title="地図上でフォーカス"
+                      >
+                        <Crosshair className="h-3.5 w-3.5" />
+                      </button>
                       {d.status === 'unvisited' && (
                         <button
                           type="button"
@@ -514,6 +560,15 @@ export function DistrictMapPage() {
         spotCount={project.spotCount}
         onClose={() => setResetOpen(false)}
         onConfirm={handleReset}
+      />
+
+      {/* 印刷用 PDF 出力ダイアログ */}
+      <PdfExportDialog
+        open={pdfDialogOpen}
+        projectName={project.name}
+        districtCount={project.districts.length}
+        onClose={() => setPdfDialogOpen(false)}
+        onExport={handleExportPdf}
       />
     </div>
   );

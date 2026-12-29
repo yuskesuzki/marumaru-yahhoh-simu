@@ -17,6 +17,21 @@ export interface ExportDistrictInput {
   updatedAt: string;
 }
 
+export interface ExportSubdistrictInput {
+  id: number;
+  districtId: number;
+  districtName: string;
+  projectId: number;
+  projectName: string;
+  name: string;
+  fullName: string;
+  status: DistrictStatus;
+  loaUri: string;
+  centerLat: number;
+  centerLng: number;
+  geojson: GeoJsonGeometry;
+}
+
 export interface ExportSpotInput {
   id: number;
   districtId: number;
@@ -54,7 +69,8 @@ const STATUS_LABEL: Record<DistrictStatus, string> = {
 
 export function buildExportFeatureCollection(
   districts: ExportDistrictInput[],
-  spots: ExportSpotInput[]
+  spots: ExportSpotInput[],
+  subdistricts: ExportSubdistrictInput[] = []
 ): ExportFeatureCollection {
   const districtFeatures: ExportFeature[] = districts.map((d) => ({
     type: 'Feature',
@@ -76,6 +92,27 @@ export function buildExportFeatureCollection(
       centerLng: d.centerLng,
       spotCount: d.spotCount,
       updatedAt: d.updatedAt,
+    },
+  }));
+
+  const subdistrictFeatures: ExportFeature[] = subdistricts.map((sd) => ({
+    type: 'Feature',
+    id: `subdistrict-${sd.id}`,
+    geometry: sd.geojson,
+    properties: {
+      featureType: 'subdistrict',
+      subdistrictId: sd.id,
+      districtId: sd.districtId,
+      districtName: sd.districtName,
+      projectId: sd.projectId,
+      projectName: sd.projectName,
+      name: sd.name,
+      fullName: sd.fullName,
+      status: sd.status,
+      statusLabel: STATUS_LABEL[sd.status] ?? sd.status,
+      loaUri: sd.loaUri,
+      centerLat: sd.centerLat,
+      centerLng: sd.centerLng,
     },
   }));
 
@@ -106,7 +143,7 @@ export function buildExportFeatureCollection(
 
   return {
     type: 'FeatureCollection',
-    features: [...districtFeatures, ...spotFeatures],
+    features: [...districtFeatures, ...subdistrictFeatures, ...spotFeatures],
   };
 }
 

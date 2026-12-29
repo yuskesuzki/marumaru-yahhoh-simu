@@ -44,11 +44,51 @@ export function createDatabase(dbPath: string): AppDatabase {
       center_lat REAL NOT NULL,
       center_lng REAL NOT NULL,
       bbox TEXT NOT NULL,
+      subpolygons_loaded INTEGER NOT NULL DEFAULT 0,
+      dissolved INTEGER NOT NULL DEFAULT 0,
       updated_at TEXT NOT NULL DEFAULT (datetime('now')),
       UNIQUE(project_id, loa_uri)
     );
 
     CREATE INDEX IF NOT EXISTS idx_districts_project_id ON districts(project_id);
+
+    CREATE TABLE IF NOT EXISTS district_subpolygons (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      district_id INTEGER NOT NULL REFERENCES districts(id) ON DELETE CASCADE,
+      project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      full_name TEXT NOT NULL,
+      loa_uri TEXT NOT NULL,
+      geojson TEXT NOT NULL,
+      center_lat REAL NOT NULL,
+      center_lng REAL NOT NULL,
+      bbox TEXT NOT NULL,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(district_id, loa_uri)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_district_subpolygons_district_id ON district_subpolygons(district_id);
+    CREATE INDEX IF NOT EXISTS idx_district_subpolygons_project_id ON district_subpolygons(project_id);
+
+    CREATE TABLE IF NOT EXISTS loa_subpolygon_cache (
+      loa_uri TEXT PRIMARY KEY,
+      parent_loa_uri TEXT NOT NULL,
+      name TEXT NOT NULL,
+      full_name TEXT NOT NULL,
+      geojson TEXT NOT NULL,
+      center_lat REAL NOT NULL,
+      center_lng REAL NOT NULL,
+      bbox TEXT NOT NULL,
+      fetched_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_loa_subpolygon_cache_parent ON loa_subpolygon_cache(parent_loa_uri);
+
+    CREATE TABLE IF NOT EXISTS loa_subpolygon_parent_done (
+      parent_loa_uri TEXT PRIMARY KEY,
+      child_count INTEGER NOT NULL DEFAULT 0,
+      fetched_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
 
     CREATE TABLE IF NOT EXISTS loa_cache (
       loa_uri TEXT PRIMARY KEY,
@@ -101,6 +141,16 @@ export function createDatabase(dbPath: string): AppDatabase {
   }
   if (!existingColumnNames.has('phone')) {
     db.exec("ALTER TABLE spots ADD COLUMN phone TEXT NOT NULL DEFAULT '';");
+  }
+
+  // 既存DB向けマイグレーション: districts テーブルに subpolygons_loaded / dissolved カラムを追加
+  const districtColumns = db.prepare('PRAGMA table_info(districts)').all() as unknown as Array<{ name: string }>;
+  const existingDistrictCols = new Set(districtColumns.map((col) => col.name));
+  if (!existingDistrictCols.has('subpolygons_loaded')) {
+    db.exec('ALTER TABLE districts ADD COLUMN subpolygons_loaded INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!existingDistrictCols.has('dissolved')) {
+    db.exec('ALTER TABLE districts ADD COLUMN dissolved INTEGER NOT NULL DEFAULT 0;');
   }
 
   return {

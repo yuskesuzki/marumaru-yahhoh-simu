@@ -10,13 +10,14 @@ import type {
 } from '../../shared/types.js';
 
 import { buildAttachmentHeader, buildExportFeatureCollection } from '../geojson.js';
+import { ensureDistrictSubpolygons, type LoaFetcher } from '../loa.js';
 
 const VALID_STATUSES = new Set<DistrictStatus>(['unvisited', 'selected', 'completed']);
 
-export function createDistrictsRoute(db: DatabaseSync) {
+export function createDistrictsRoute(db: DatabaseSync, loaFetcher?: LoaFetcher) {
   const app = new Hono();
 
-  app.get('/:id', (c) => {
+  app.get('/:id', async (c) => {
     const id = Number(c.req.param('id'));
     if (!Number.isInteger(id) || id <= 0) {
       return c.json({ error: '無効な街区IDです。' }, 400);
@@ -134,6 +135,8 @@ export function createDistrictsRoute(db: DatabaseSync) {
       photos: photosBySpot.get(s.id) ?? [],
     }));
 
+    const subpolygons = await ensureDistrictSubpolygons(db, row.id, loaFetcher);
+
     const detail: DistrictDetail = {
       id: row.id,
       projectId: row.project_id,
@@ -149,6 +152,7 @@ export function createDistrictsRoute(db: DatabaseSync) {
       centerLng: row.center_lng,
       bbox: JSON.parse(row.bbox) as BBox,
       spots,
+      subpolygons,
       updatedAt: row.updated_at,
     };
 
@@ -242,6 +246,25 @@ export function createDistrictsRoute(db: DatabaseSync) {
       photoFilesBySpot.set(p.spot_id, list);
     }
 
+    const subRows = db
+      .prepare(
+        `SELECT id, district_id, project_id, name, full_name, loa_uri, geojson, center_lat, center_lng
+         FROM district_subpolygons
+         WHERE district_id = ?
+         ORDER BY full_name COLLATE NOCASE ASC`
+      )
+      .all(id) as unknown as Array<{
+      id: number;
+      district_id: number;
+      project_id: number;
+      name: string;
+      full_name: string;
+      loa_uri: string;
+      geojson: string;
+      center_lat: number;
+      center_lng: number;
+    }>;
+
     const collection = buildExportFeatureCollection(
       [
         {
@@ -276,6 +299,20 @@ export function createDistrictsRoute(db: DatabaseSync) {
         photoFilenames: photoFilesBySpot.get(s.id) ?? [],
         createdAt: s.created_at,
         updatedAt: s.updated_at,
+      })),
+      subRows.map((sd) => ({
+        id: sd.id,
+        districtId: sd.district_id,
+        districtName: row.name,
+        projectId: sd.project_id,
+        projectName: row.project_name,
+        name: sd.name,
+        fullName: sd.full_name,
+        status: row.status,
+        loaUri: sd.loa_uri,
+        centerLat: sd.center_lat,
+        centerLng: sd.center_lng,
+        geojson: JSON.parse(sd.geojson) as GeoJsonGeometry,
       }))
     );
 

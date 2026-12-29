@@ -4,6 +4,7 @@ import type {
   DistrictDetail,
   DistrictStatus,
   MunicipalityMaster,
+  PdfExportOptions,
   ProjectDetail,
   ProjectSummary,
   ResetProjectResponse,
@@ -136,11 +137,29 @@ export const api = {
   },
 
   async downloadProjectGeoJson(projectId: number, fallbackFilename: string): Promise<void> {
-    await downloadGeoJson(`/api/projects/${projectId}/export/geojson`, fallbackFilename);
+    await downloadFile(`/api/projects/${projectId}/export/geojson`, fallbackFilename);
   },
 
   async downloadDistrictGeoJson(districtId: number, fallbackFilename: string): Promise<void> {
-    await downloadGeoJson(`/api/districts/${districtId}/export/geojson`, fallbackFilename);
+    await downloadFile(`/api/districts/${districtId}/export/geojson`, fallbackFilename);
+  },
+
+  async downloadProjectPdf(
+    projectId: number,
+    options: PdfExportOptions,
+    fallbackFilename: string
+  ): Promise<void> {
+    const params = new URLSearchParams({
+      paperSize: options.paperSize,
+      orientation: options.orientation,
+      grid: options.grid,
+      includeIndex: options.includeIndex ? 'true' : 'false',
+    });
+    await downloadFile(`/api/projects/${projectId}/export/pdf?${params}`, fallbackFilename);
+  },
+
+  loadProjectSubpolygons(projectId: number): Promise<{ started: boolean; projectId: number }> {
+    return request(`/api/projects/${projectId}/load-subpolygons`, { method: 'POST' });
   },
 
   reverseGeocode(lat: number, lng: number, projectId?: number): Promise<ReverseGeocodeResult> {
@@ -173,7 +192,7 @@ function parseDownloadFilename(contentDisposition: string | null, fallback: stri
   return fallback;
 }
 
-async function downloadGeoJson(url: string, fallbackFilename: string): Promise<void> {
+async function downloadFile(url: string, fallbackFilename: string): Promise<void> {
   const res = await fetch(url);
   if (!res.ok) {
     const data = await res.json().catch(() => null);

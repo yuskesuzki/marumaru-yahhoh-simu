@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
-import type { BBox, GeoJsonFeature, GeoJsonGeometry } from '../shared/types.js';
+import type { BBox, DistrictSubpolygon, GeoJsonFeature, GeoJsonGeometry } from '../shared/types.js';
+import { dissolveGeometry } from './dissolve.js';
 
 const LOA_BASE_URL = 'https://uedayou.net/loa/';
 const HAS_PART_KEY = 'http://purl.org/dc/terms/hasPart';
@@ -21,6 +22,7 @@ export interface LoaDistrictRecord {
 export interface LoaFetcher {
   fetchTownUris(municipalityUri: string): Promise<string[]>;
   fetchDistrictGeoJson(townUri: string): Promise<GeoJsonFeature | null>;
+  fetchSubAreaUris?(townUri: string): Promise<string[]>;
 }
 
 /**
@@ -241,6 +243,27 @@ export const defaultLoaFetcher: LoaFetcher = {
       .filter((v): v is string => typeof v === 'string' && v.startsWith(LOA_BASE_URL));
   },
 
+  async fetchSubAreaUris(townUri: string): Promise<string[]> {
+    const encoded = townUri.startsWith(LOA_BASE_URL)
+      ? `${LOA_BASE_URL}${encodeURIComponent(decodeURIComponent(townUri.slice(LOA_BASE_URL.length)))}.json`
+      : `${townUri}.json`;
+    const res = await fetchWithRetry(encoded);
+    if (res.status === 404) return [];
+    if (!res.ok) {
+      throw new Error(`サブエリア一覧の取得に失敗しました (HTTP ${res.status})`);
+    }
+    const data = (await res.json()) as Record<
+      string,
+      Record<string, Array<{ type: string; value: string }>>
+    >;
+    const rootKey = Object.keys(data)[0];
+    if (!rootKey) return [];
+    const parts = data[rootKey]?.[HAS_PART_KEY] ?? [];
+    return parts
+      .map((p) => p.value)
+      .filter((v): v is string => typeof v === 'string' && v.startsWith(LOA_BASE_URL));
+  },
+
   async fetchDistrictGeoJson(townUri: string): Promise<GeoJsonFeature | null> {
     const rawName = decodeURIComponent(townUri.slice(LOA_BASE_URL.length));
     const url = `${LOA_BASE_URL}${encodeURIComponent(rawName)}.geojson`;
@@ -326,15 +349,16 @@ export async function loadProjectDistricts(
   `);
 
   const upsertDistrictStmt = db.prepare(`
-    INSERT INTO districts (project_id, name, full_name, loa_uri, status, geojson, center_lat, center_lng, bbox, updated_at)
-    VALUES (?, ?, ?, ?, 'unvisited', ?, ?, ?, ?, datetime('now'))
+    INSERT INTO districts (project_id, name, full_name, loa_uri, status, geojson, center_lat, center_lng, bbox, dissolved, updated_at)
+    VALUES (?, ?, ?, ?, 'unvisited', ?, ?, ?, ?, 1, datetime('now'))
     ON CONFLICT(project_id, loa_uri) DO UPDATE SET
       name = excluded.name,
       full_name = excluded.full_name,
       geojson = excluded.geojson,
       center_lat = excluded.center_lat,
       center_lng = excluded.center_lng,
-      bbox = excluded.bbox
+      bbox = excluded.bbox,
+      dissolved = 1
   `);
 
   const projectExistsStmt = db.prepare(`SELECT id FROM projects WHERE id = ?`);
@@ -380,23 +404,41 @@ export async function loadProjectDistricts(
             | undefined;
 
           if (cached) {
+            let dissolvedStr = cached.geojson;
+            let centerLat = cached.center_lat;
+            let centerLng = cached.center_lng;
+            let bboxStr = cached.bbox;
+            try {
+              const parsed = JSON.parse(cached.geojson) as GeoJsonGeometry;
+              if (parsed.type === 'MultiPolygon') {
+                const dissolved = dissolveGeometry(parsed);
+                const metrics = computeBBoxAndCenter(dissolved);
+                dissolvedStr = JSON.stringify(dissolved);
+                centerLat = metrics.centerLat;
+                centerLng = metrics.centerLng;
+                bboxStr = JSON.stringify(metrics.bbox);
+              }
+            } catch {
+              // キャッシュ値をそのまま利用
+            }
             upsertDistrictStmt.run(
               projectId,
               cached.town_name,
               cached.full_name,
               cached.loa_uri,
-              cached.geojson,
-              cached.center_lat,
-              cached.center_lng,
-              cached.bbox
+              dissolvedStr,
+              centerLat,
+              centerLng,
+              bboxStr
             );
             savedCount++;
           } else {
             const feature = await fetcher.fetchDistrictGeoJson(townUri);
             if (feature && projectExistsStmt.get(projectId)) {
               const { townName, fullName } = deriveTownName(feature, townUri, municipalityFullName);
-              const { bbox, centerLat, centerLng } = computeBBoxAndCenter(feature.geometry);
-              const geojsonStr = JSON.stringify(feature.geometry);
+              const dissolvedGeometry = dissolveGeometry(feature.geometry);
+              const { bbox, centerLat, centerLng } = computeBBoxAndCenter(dissolvedGeometry);
+              const geojsonStr = JSON.stringify(dissolvedGeometry);
               const bboxStr = JSON.stringify(bbox);
 
               upsertCacheStmt.run(
@@ -462,4 +504,341 @@ export async function loadProjectDistricts(
   } finally {
     activeLoads.delete(projectId);
   }
+}
+
+/**
+ * 親街区配下の URI が「丁目・小字等のサブエリア」であるかを判定する
+ * （単なる番地・号・数字のみは除外する）
+ */
+export function isSubAreaCandidate(parentFullName: string, childFullName: string): boolean {
+  const parent = parentFullName.trim();
+  const child = childFullName.trim();
+  if (!child || child === parent) return false;
+
+  const suffix = child.startsWith(parent) ? child.slice(parent.length).trim() : child;
+  if (!suffix) return false;
+
+  // 数字・ハイフンのみ（例: "あかね町1", "12-3"）
+  if (/^[0-9０-９\-－]+$/.test(suffix)) return false;
+  // 番地・号表記（例: "1番", "12番地", "3号", "100番地1"）
+  if (/^[0-9０-９]+(?:番地?|号)/.test(suffix)) return false;
+  // 無番地表記
+  if (/^無番地/.test(suffix)) return false;
+
+  return true;
+}
+
+function readDistrictSubpolygonsFromDb(db: DatabaseSync, districtId: number): DistrictSubpolygon[] {
+  const rows = db
+    .prepare(
+      `SELECT id, district_id, name, full_name, loa_uri, geojson, center_lat, center_lng, bbox
+       FROM district_subpolygons
+       WHERE district_id = ?
+       ORDER BY full_name COLLATE NOCASE ASC`
+    )
+    .all(districtId) as unknown as Array<{
+    id: number;
+    district_id: number;
+    name: string;
+    full_name: string;
+    loa_uri: string;
+    geojson: string;
+    center_lat: number;
+    center_lng: number;
+    bbox: string;
+  }>;
+
+  return rows.map((r) => ({
+    id: r.id,
+    districtId: r.district_id,
+    name: r.name,
+    fullName: r.full_name,
+    loaUri: r.loa_uri,
+    geojson: JSON.parse(r.geojson) as GeoJsonGeometry,
+    centerLat: r.center_lat,
+    centerLng: r.center_lng,
+    bbox: JSON.parse(r.bbox) as BBox,
+  }));
+}
+
+function deriveSubAreaShortName(
+  parentFullName: string,
+  subFullName: string,
+  feature: GeoJsonFeature | null
+): string {
+  const props = feature?.properties ?? {};
+  const chome = typeof props.chome === 'string' && props.chome.trim() ? props.chome.trim() : '';
+  const town = typeof props.town === 'string' && props.town.trim() ? props.town.trim() : '';
+  if (town && chome) {
+    return `${town}${chome}丁目`;
+  }
+  if (subFullName.startsWith(parentFullName)) {
+    const rest = subFullName.slice(parentFullName.length).trim();
+    if (rest) return rest;
+  }
+  return subFullName;
+}
+
+const activeSubpolygonLoads = new Map<number, Promise<DistrictSubpolygon[]>>();
+const activeProjectSubpolygonLoads = new Set<number>();
+
+/**
+ * 指定街区配下の個別住所ポリゴン（丁目・小字等）をオンデマンドで取得・キャッシュして返す。
+ * 取得に失敗した場合は subpolygons_loaded を 0 のままにし、空配列を返す。
+ */
+export async function ensureDistrictSubpolygons(
+  db: DatabaseSync,
+  districtId: number,
+  fetcher: LoaFetcher = defaultLoaFetcher
+): Promise<DistrictSubpolygon[]> {
+  const inflight = activeSubpolygonLoads.get(districtId);
+  if (inflight) return inflight;
+
+  const task = (async (): Promise<DistrictSubpolygon[]> => {
+    const district = db
+      .prepare(
+        `SELECT id, project_id, name, full_name, loa_uri, subpolygons_loaded
+         FROM districts WHERE id = ?`
+      )
+      .get(districtId) as
+      | {
+          id: number;
+          project_id: number;
+          name: string;
+          full_name: string;
+          loa_uri: string;
+          subpolygons_loaded: number;
+        }
+      | undefined;
+
+    if (!district) return [];
+    if (district.subpolygons_loaded === 1) {
+      return readDistrictSubpolygonsFromDb(db, districtId);
+    }
+
+    const upsertDistrictSub = db.prepare(`
+      INSERT INTO district_subpolygons
+        (district_id, project_id, name, full_name, loa_uri, geojson, center_lat, center_lng, bbox, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+      ON CONFLICT(district_id, loa_uri) DO UPDATE SET
+        name = excluded.name,
+        full_name = excluded.full_name,
+        geojson = excluded.geojson,
+        center_lat = excluded.center_lat,
+        center_lng = excluded.center_lng,
+        bbox = excluded.bbox,
+        updated_at = datetime('now')
+    `);
+
+    const markLoadedStmt = db.prepare(
+      'UPDATE districts SET subpolygons_loaded = 1 WHERE id = ?'
+    );
+
+    // 1. 親URIのサブポリゴン取得済みキャッシュを確認
+    const parentDone = db
+      .prepare('SELECT parent_loa_uri, child_count FROM loa_subpolygon_parent_done WHERE parent_loa_uri = ?')
+      .get(district.loa_uri) as { parent_loa_uri: string; child_count: number } | undefined;
+
+    if (parentDone) {
+      const cachedRows = db
+        .prepare(
+          `SELECT loa_uri, name, full_name, geojson, center_lat, center_lng, bbox
+           FROM loa_subpolygon_cache WHERE parent_loa_uri = ?`
+        )
+        .all(district.loa_uri) as unknown as Array<{
+        loa_uri: string;
+        name: string;
+        full_name: string;
+        geojson: string;
+        center_lat: number;
+        center_lng: number;
+        bbox: string;
+      }>;
+
+      for (const c of cachedRows) {
+        upsertDistrictSub.run(
+          district.id,
+          district.project_id,
+          c.name,
+          c.full_name,
+          c.loa_uri,
+          c.geojson,
+          c.center_lat,
+          c.center_lng,
+          c.bbox
+        );
+      }
+      markLoadedStmt.run(district.id);
+      return readDistrictSubpolygonsFromDb(db, districtId);
+    }
+
+    // 2. 住所LODから配下 URI を取得
+    const fetchSubAreaUris = fetcher.fetchSubAreaUris ?? defaultLoaFetcher.fetchSubAreaUris!;
+    try {
+      const rawChildUris = await fetchSubAreaUris(district.loa_uri);
+      const candidateUris = rawChildUris.filter((uri) => {
+        const childFullName = decodeURIComponent(uri.slice(LOA_BASE_URL.length));
+        return isSubAreaCandidate(district.full_name, childFullName);
+      });
+
+      const upsertCacheSub = db.prepare(`
+        INSERT INTO loa_subpolygon_cache
+          (loa_uri, parent_loa_uri, name, full_name, geojson, center_lat, center_lng, bbox, fetched_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+        ON CONFLICT(loa_uri) DO UPDATE SET
+          name = excluded.name,
+          full_name = excluded.full_name,
+          geojson = excluded.geojson,
+          center_lat = excluded.center_lat,
+          center_lng = excluded.center_lng,
+          bbox = excluded.bbox,
+          fetched_at = datetime('now')
+      `);
+
+      const getDistrictExists = db.prepare('SELECT id FROM districts WHERE id = ?');
+      let savedCount = 0;
+      let nextIdx = 0;
+
+      const worker = async () => {
+        while (nextIdx < candidateUris.length) {
+          const uri = candidateUris[nextIdx++];
+          if (!getDistrictExists.get(districtId)) return;
+
+          try {
+            const feature = await fetcher.fetchDistrictGeoJson(uri);
+            if (!feature) continue;
+            const fullNameFromUri = decodeURIComponent(uri.slice(LOA_BASE_URL.length));
+            const props = feature.properties ?? {};
+            const fullName =
+              typeof props.notation === 'string' && props.notation.trim()
+                ? props.notation.trim()
+                : fullNameFromUri;
+            const shortName = deriveSubAreaShortName(district.full_name, fullName, feature);
+            const { bbox, centerLat, centerLng } = computeBBoxAndCenter(feature.geometry);
+            const geojsonStr = JSON.stringify(feature.geometry);
+            const bboxStr = JSON.stringify(bbox);
+
+            upsertCacheSub.run(
+              uri,
+              district.loa_uri,
+              shortName,
+              fullName,
+              geojsonStr,
+              centerLat,
+              centerLng,
+              bboxStr
+            );
+
+            if (getDistrictExists.get(districtId)) {
+              upsertDistrictSub.run(
+                district.id,
+                district.project_id,
+                shortName,
+                fullName,
+                uri,
+                geojsonStr,
+                centerLat,
+                centerLng,
+                bboxStr
+              );
+              savedCount++;
+            }
+          } catch (err) {
+            console.warn(`[LOA] サブポリゴン取得をスキップ: ${uri}`, err);
+          }
+        }
+      };
+
+      if (candidateUris.length > 0) {
+        const workers = Array.from(
+          { length: Math.min(DEFAULT_CONCURRENCY, candidateUris.length) },
+          () => worker()
+        );
+        await Promise.all(workers);
+      }
+
+      if (!getDistrictExists.get(districtId)) return [];
+
+      db.prepare(
+        `INSERT INTO loa_subpolygon_parent_done (parent_loa_uri, child_count, fetched_at)
+         VALUES (?, ?, datetime('now'))
+         ON CONFLICT(parent_loa_uri) DO UPDATE SET
+           child_count = excluded.child_count,
+           fetched_at = datetime('now')`
+      ).run(district.loa_uri, savedCount);
+
+      markLoadedStmt.run(district.id);
+      return readDistrictSubpolygonsFromDb(db, districtId);
+    } catch (err) {
+      console.warn(`[LOA] 街区 ${districtId} (${district.full_name}) のサブポリゴン取得に失敗:`, err);
+      return [];
+    }
+  })();
+
+  activeSubpolygonLoads.set(districtId, task);
+  try {
+    return await task;
+  } finally {
+    activeSubpolygonLoads.delete(districtId);
+  }
+}
+
+export async function loadProjectSubpolygons(
+  db: DatabaseSync,
+  projectId: number,
+  fetcher: LoaFetcher = defaultLoaFetcher
+): Promise<void> {
+  if (activeProjectSubpolygonLoads.has(projectId)) return;
+  activeProjectSubpolygonLoads.add(projectId);
+  try {
+    const rows = db
+      .prepare('SELECT id FROM districts WHERE project_id = ? AND subpolygons_loaded = 0 ORDER BY id ASC')
+      .all(projectId) as unknown as Array<{ id: number }>;
+
+    for (const row of rows) {
+      await ensureDistrictSubpolygons(db, row.id, fetcher);
+    }
+  } finally {
+    activeProjectSubpolygonLoads.delete(projectId);
+  }
+}
+
+/**
+ * 既存プロジェクトの未ディゾルブ街区ポリゴンを一括ディゾルブ結合して DB に保存する。
+ * 処理済みの行は dissolved = 1 になるため2回目以降はコスト 0。
+ */
+export function ensureProjectDistrictsDissolved(db: DatabaseSync, projectId: number): number {
+  const rows = db
+    .prepare('SELECT id, geojson FROM districts WHERE project_id = ? AND dissolved = 0')
+    .all(projectId) as unknown as Array<{ id: number; geojson: string }>;
+
+  if (rows.length === 0) return 0;
+
+  const updateStmt = db.prepare(`
+    UPDATE districts
+    SET geojson = ?, center_lat = ?, center_lng = ?, bbox = ?, dissolved = 1
+    WHERE id = ?
+  `);
+
+  db.exec('BEGIN;');
+  try {
+    for (const row of rows) {
+      const parsed = JSON.parse(row.geojson) as GeoJsonGeometry;
+      const dissolved = dissolveGeometry(parsed);
+      const { bbox, centerLat, centerLng } = computeBBoxAndCenter(dissolved);
+      updateStmt.run(
+        JSON.stringify(dissolved),
+        centerLat,
+        centerLng,
+        JSON.stringify(bbox),
+        row.id
+      );
+    }
+    db.exec('COMMIT;');
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
+  }
+
+  return rows.length;
 }

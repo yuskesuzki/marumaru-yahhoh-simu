@@ -169,6 +169,7 @@ export function WalkMapPage() {
   const mapRef = useRef<MapLibreMap | null>(null);
   const mapReadyRef = useRef(false);
   const spotMarkersRef = useRef<Marker[]>([]);
+  const subLabelMarkersRef = useRef<Marker[]>([]);
   const tempMarkerRef = useRef<Marker | null>(null);
   const movingMarkerRef = useRef<Marker | null>(null);
   const userMarkerRef = useRef<Marker | null>(null);
@@ -208,8 +209,9 @@ export function WalkMapPage() {
     void fetchDistrict();
   }, [fetchDistrict]);
 
-  // 街区ポリゴンの色・形状をマップへ反映
+  // 街区ポリゴン（OSM街歩き地図では個別住所ポリゴンがある場合それを主表示し、外周を親枠線で強調）
   const syncPolygonLayer = useCallback((map: MapLibreMap, data: DistrictDetail) => {
+    const hasSubpolygons = data.subpolygons.length > 0;
     const featureCollection = {
       type: 'FeatureCollection' as const,
       features: [
@@ -221,12 +223,23 @@ export function WalkMapPage() {
       ],
     };
 
-    const colors = districtPolygonColors(data.status);
-    const source = map.getSource('district-polygon') as maplibregl.GeoJSONSource | undefined;
+    const subFeatureCollection = {
+      type: 'FeatureCollection' as const,
+      features: data.subpolygons.map((sd) => ({
+        type: 'Feature' as const,
+        geometry: sd.geojson,
+        properties: { name: sd.name, fullName: sd.fullName },
+      })),
+    };
 
+    const colors = districtPolygonColors(data.status);
+    const parentFillOpacity = hasSubpolygons ? 0 : 0.2;
+
+    const source = map.getSource('district-polygon') as maplibregl.GeoJSONSource | undefined;
     if (source) {
       source.setData(featureCollection as GeoJSON.GeoJSON);
       map.setPaintProperty('district-fill', 'fill-color', colors.fill);
+      map.setPaintProperty('district-fill', 'fill-opacity', parentFillOpacity);
       map.setPaintProperty('district-outline', 'line-color', colors.line);
     } else {
       map.addSource('district-polygon', {
@@ -239,7 +252,7 @@ export function WalkMapPage() {
         source: 'district-polygon',
         paint: {
           'fill-color': colors.fill,
-          'fill-opacity': 0.22,
+          'fill-opacity': parentFillOpacity,
         },
       });
       map.addLayer({
@@ -252,6 +265,46 @@ export function WalkMapPage() {
           'line-opacity': 0.92,
         },
       });
+    }
+
+    // 住所ごとの個別ポリゴン（丁目・小字等）レイヤー
+    const subSource = map.getSource('district-subpolygons') as maplibregl.GeoJSONSource | undefined;
+    if (subSource) {
+      subSource.setData(subFeatureCollection as GeoJSON.GeoJSON);
+      map.setPaintProperty('district-sub-fill', 'fill-color', colors.fill);
+      map.setPaintProperty('district-sub-fill', 'fill-opacity', hasSubpolygons ? 0.2 : 0);
+      map.setPaintProperty('district-sub-outline', 'line-color', colors.line);
+    } else {
+      map.addSource('district-subpolygons', {
+        type: 'geojson',
+        data: subFeatureCollection as GeoJSON.GeoJSON,
+      });
+      map.addLayer(
+        {
+          id: 'district-sub-fill',
+          type: 'fill',
+          source: 'district-subpolygons',
+          paint: {
+            'fill-color': colors.fill,
+            'fill-opacity': hasSubpolygons ? 0.2 : 0,
+          },
+        },
+        'district-outline'
+      );
+      map.addLayer(
+        {
+          id: 'district-sub-outline',
+          type: 'line',
+          source: 'district-subpolygons',
+          paint: {
+            'line-color': colors.line,
+            'line-width': 1.8,
+            'line-dasharray': [3, 2],
+            'line-opacity': 0.88,
+          },
+        },
+        'district-outline'
+      );
     }
   }, []);
 
@@ -337,6 +390,8 @@ export function WalkMapPage() {
       userMarkerRef.current = null;
       spotMarkersRef.current.forEach((m) => m.remove());
       spotMarkersRef.current = [];
+      subLabelMarkersRef.current.forEach((m) => m.remove());
+      subLabelMarkersRef.current = [];
       mapReadyRef.current = false;
       map.remove();
       mapRef.current = null;
@@ -344,12 +399,35 @@ export function WalkMapPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [Boolean(district)]);
 
-  // 街区データ更新時のポリゴン色更新
+  // 街区データ更新時のポリゴン色更新 & 丁目ラベルマーカー同期
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReadyRef.current || !district) return;
     syncPolygonLayer(map, district);
   }, [district, syncPolygonLayer]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !district) return;
+
+    subLabelMarkersRef.current.forEach((m) => m.remove());
+    subLabelMarkersRef.current = [];
+
+    if (district.subpolygons.length === 0) return;
+
+    subLabelMarkersRef.current = district.subpolygons.map((sd) => {
+      const shortLabel = sd.name.startsWith(district.name)
+        ? sd.name.slice(district.name.length) || sd.name
+        : sd.name;
+      const el = document.createElement('div');
+      el.className =
+        'pointer-events-none select-none rounded-md border border-white/90 bg-white/80 px-1.5 py-0.5 text-[11px] font-bold text-slate-800 shadow-sm backdrop-blur-[1px]';
+      el.textContent = shortLabel;
+      return new maplibregl.Marker({ element: el, anchor: 'center' })
+        .setLngLat([sd.centerLng, sd.centerLat])
+        .addTo(map);
+    });
+  }, [district]);
 
   // 背景地図切替（setStyle を使わず visibility 切替でポリゴン消失を防止）
   useEffect(() => {
@@ -759,7 +837,9 @@ export function WalkMapPage() {
                 </span>
               </div>
               <p className="truncate text-[11px] font-medium text-slate-500">
-                {district.projectName} ・ 訪問地点 {district.spots.length} 件
+                {district.projectName}
+                {district.subpolygons.length > 0 ? ` ・ ${district.subpolygons.length}区分` : ''}
+                {` ・ 訪問地点 ${district.spots.length} 件`}
               </p>
             </div>
           </div>

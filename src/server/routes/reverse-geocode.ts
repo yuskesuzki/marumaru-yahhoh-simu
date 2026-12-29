@@ -1,10 +1,12 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { Hono } from 'hono';
+import type { LoaFetcher } from '../loa.js';
 import { reverseGeocode, type ExternalReverseGeocoder } from '../reverse-geocode.js';
 
 export function createReverseGeocodeRoute(
   db: DatabaseSync,
-  externalGeocoder?: ExternalReverseGeocoder
+  externalGeocoder?: ExternalReverseGeocoder,
+  loaFetcher?: LoaFetcher
 ) {
   const app = new Hono();
 
@@ -33,6 +35,7 @@ export function createReverseGeocodeRoute(
     const result = await reverseGeocode(db, lat, lng, {
       projectId: validProjectId,
       externalGeocoder,
+      loaFetcher,
     });
 
     if (!result) {

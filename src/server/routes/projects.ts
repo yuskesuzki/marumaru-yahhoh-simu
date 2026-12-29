@@ -8,13 +8,22 @@ import type {
   DistrictSummary,
   GeoJsonGeometry,
   MunicipalityMaster,
+  PdfGridOption,
+  PdfOrientation,
+  PdfPaperSize,
   ProjectDetail,
   ProjectLoadStatus,
   ProjectSummary,
   SpotPin,
 } from '../../shared/types.js';
 import { buildAttachmentHeader, buildExportFeatureCollection } from '../geojson.js';
-import { loadProjectDistricts, type LoaFetcher } from '../loa.js';
+import {
+  ensureProjectDistrictsDissolved,
+  loadProjectDistricts,
+  loadProjectSubpolygons,
+  type LoaFetcher,
+} from '../loa.js';
+import { generateProjectMapPdf } from '../pdf.js';
 
 interface ProjectRow {
   id: number;
@@ -172,6 +181,8 @@ export function createProjectsRoute(opts: {
       return c.json({ error: 'プロジェクトが見つかりません。' }, 404);
     }
 
+    ensureProjectDistrictsDissolved(db, id);
+
     const districtRows = db
       .prepare(
         `SELECT id, project_id, name, full_name, loa_uri, status, geojson, center_lat, center_lng, bbox, updated_at
@@ -325,12 +336,33 @@ export function createProjectsRoute(opts: {
 
     const spotCountByDistrict = new Map<number, number>();
     const districtNameById = new Map<number, string>();
+    const districtStatusById = new Map<number, DistrictStatus>();
     for (const d of districtRows) {
       districtNameById.set(d.id, d.name);
+      districtStatusById.set(d.id, d.status);
     }
     for (const s of spotRows) {
       spotCountByDistrict.set(s.district_id, (spotCountByDistrict.get(s.district_id) ?? 0) + 1);
     }
+
+    const subRows = db
+      .prepare(
+        `SELECT id, district_id, project_id, name, full_name, loa_uri, geojson, center_lat, center_lng
+         FROM district_subpolygons
+         WHERE project_id = ?
+         ORDER BY full_name COLLATE NOCASE ASC`
+      )
+      .all(id) as unknown as Array<{
+      id: number;
+      district_id: number;
+      project_id: number;
+      name: string;
+      full_name: string;
+      loa_uri: string;
+      geojson: string;
+      center_lat: number;
+      center_lng: number;
+    }>;
 
     const collection = buildExportFeatureCollection(
       districtRows.map((d) => ({
@@ -364,6 +396,20 @@ export function createProjectsRoute(opts: {
         photoFilenames: photoFilesBySpot.get(s.id) ?? [],
         createdAt: s.created_at,
         updatedAt: s.updated_at,
+      })),
+      subRows.map((sd) => ({
+        id: sd.id,
+        districtId: sd.district_id,
+        districtName: districtNameById.get(sd.district_id) ?? '',
+        projectId: sd.project_id,
+        projectName: project.name,
+        name: sd.name,
+        fullName: sd.full_name,
+        status: districtStatusById.get(sd.district_id) ?? 'unvisited',
+        loaUri: sd.loa_uri,
+        centerLat: sd.center_lat,
+        centerLng: sd.center_lng,
+        geojson: JSON.parse(sd.geojson) as GeoJsonGeometry,
       }))
     );
 
@@ -375,6 +421,103 @@ export function createProjectsRoute(opts: {
         `${project.name}.geojson`
       ),
     });
+  });
+
+  // 街区表示モードの印刷用 PDF 出力
+  app.get('/:id/export/pdf', async (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) {
+      return c.json({ error: '無効なプロジェクトIDです。' }, 400);
+    }
+
+    const project = db
+      .prepare('SELECT id, name FROM projects WHERE id = ?')
+      .get(id) as { id: number; name: string } | undefined;
+    if (!project) {
+      return c.json({ error: 'プロジェクトが見つかりません。' }, 404);
+    }
+
+    ensureProjectDistrictsDissolved(db, id);
+
+    const paperSizeRaw = c.req.query('paperSize') ?? 'A4';
+    const orientationRaw = c.req.query('orientation') ?? 'auto';
+    const gridRaw = c.req.query('grid') ?? 'auto';
+    const includeIndexRaw = c.req.query('includeIndex') ?? 'true';
+
+    const paperSize: PdfPaperSize = paperSizeRaw === 'A3' ? 'A3' : 'A4';
+    const orientation: PdfOrientation =
+      orientationRaw === 'portrait' || orientationRaw === 'landscape' ? orientationRaw : 'auto';
+    const grid: PdfGridOption =
+      gridRaw === '1x1' || gridRaw === '2x2' || gridRaw === '3x3' || gridRaw === '4x4'
+        ? gridRaw
+        : 'auto';
+    const includeIndex = includeIndexRaw !== 'false' && includeIndexRaw !== '0';
+
+    const districtRows = db
+      .prepare(
+        `SELECT id, name, status, geojson, center_lat, center_lng, bbox
+         FROM districts
+         WHERE project_id = ?
+         ORDER BY name COLLATE NOCASE ASC`
+      )
+      .all(id) as unknown as Array<{
+      id: number;
+      name: string;
+      status: DistrictStatus;
+      geojson: string;
+      center_lat: number;
+      center_lng: number;
+      bbox: string;
+    }>;
+
+    if (districtRows.length === 0) {
+      return c.json({ error: '出力できる街区ポリゴンがありません。' }, 400);
+    }
+
+    const spotRows = db
+      .prepare('SELECT id, name, lat, lng FROM spots WHERE project_id = ? ORDER BY id ASC')
+      .all(id) as unknown as Array<{ id: number; name: string; lat: number; lng: number }>;
+
+    const pdfBuffer = await generateProjectMapPdf({
+      projectName: project.name,
+      districts: districtRows.map((d) => ({
+        id: d.id,
+        name: d.name,
+        status: d.status,
+        geojson: JSON.parse(d.geojson) as GeoJsonGeometry,
+        centerLat: d.center_lat,
+        centerLng: d.center_lng,
+        bbox: JSON.parse(d.bbox) as BBox,
+      })),
+      spots: spotRows,
+      options: { paperSize, orientation, grid, includeIndex },
+    });
+
+    return c.body(new Uint8Array(pdfBuffer), 200, {
+      'Content-Type': 'application/pdf',
+      'Content-Disposition': buildAttachmentHeader(
+        `project-${project.id}-map.pdf`,
+        `${project.name}_街区地図.pdf`
+      ),
+    });
+  });
+
+  // 全街区のサブポリゴン（丁目）一括取得を開始
+  app.post('/:id/load-subpolygons', (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) {
+      return c.json({ error: '無効なプロジェクトIDです。' }, 400);
+    }
+
+    const project = db.prepare('SELECT id FROM projects WHERE id = ?').get(id) as
+      | { id: number }
+      | undefined;
+    if (!project) {
+      return c.json({ error: 'プロジェクトが見つかりません。' }, 404);
+    }
+
+    void loadProjectSubpolygons(db, project.id, loaFetcher);
+    return c.json({ started: true, projectId: project.id }, 202);
   });
 
   // 街区データ再取得

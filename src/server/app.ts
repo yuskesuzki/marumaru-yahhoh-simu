@@ -50,10 +50,10 @@ export function createApp(opts: CreateAppOptions) {
     '/api/projects',
     createProjectsRoute({ db, municipalities, uploadsDir, loaFetcher })
   );
-  app.route('/api/districts', createDistrictsRoute(db));
+  app.route('/api/districts', createDistrictsRoute(db, loaFetcher));
   app.route('/api/districts', createDistrictSpotsRoute(db, uploadsDir));
   app.route('/api/spots', createSpotsRoute(db, uploadsDir));
-  app.route('/api/reverse-geocode', createReverseGeocodeRoute(db, externalReverseGeocoder));
+  app.route('/api/reverse-geocode', createReverseGeocodeRoute(db, externalReverseGeocoder, loaFetcher));
 
   // アップロード画像配信（パストラバーサル防止）
   app.get('/uploads/:filename', async (c) => {
