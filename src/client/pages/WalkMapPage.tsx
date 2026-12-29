@@ -209,9 +209,9 @@ export function WalkMapPage() {
     void fetchDistrict();
   }, [fetchDistrict]);
 
-  // 街区ポリゴン（OSM街歩き地図では個別住所ポリゴンがある場合それを主表示し、外周を親枠線で強調）
+  // 街区ポリゴンを常に塗りつぶし、個別住所ポリゴン（丁目・小字等）がある場合は境界線を重ねて描画
+  // （丁目を持たない飛び地ポリゴンも親街区の塗りつぶしで漏れなく表示する）
   const syncPolygonLayer = useCallback((map: MapLibreMap, data: DistrictDetail) => {
-    const hasSubpolygons = data.subpolygons.length > 0;
     const featureCollection = {
       type: 'FeatureCollection' as const,
       features: [
@@ -233,13 +233,12 @@ export function WalkMapPage() {
     };
 
     const colors = districtPolygonColors(data.status);
-    const parentFillOpacity = hasSubpolygons ? 0 : 0.2;
 
     const source = map.getSource('district-polygon') as maplibregl.GeoJSONSource | undefined;
     if (source) {
       source.setData(featureCollection as GeoJSON.GeoJSON);
       map.setPaintProperty('district-fill', 'fill-color', colors.fill);
-      map.setPaintProperty('district-fill', 'fill-opacity', parentFillOpacity);
+      map.setPaintProperty('district-fill', 'fill-opacity', 0.2);
       map.setPaintProperty('district-outline', 'line-color', colors.line);
     } else {
       map.addSource('district-polygon', {
@@ -252,7 +251,7 @@ export function WalkMapPage() {
         source: 'district-polygon',
         paint: {
           'fill-color': colors.fill,
-          'fill-opacity': parentFillOpacity,
+          'fill-opacity': 0.2,
         },
       });
       map.addLayer({
@@ -267,30 +266,16 @@ export function WalkMapPage() {
       });
     }
 
-    // 住所ごとの個別ポリゴン（丁目・小字等）レイヤー
+    // 住所ごとの個別ポリゴン（丁目・小字等）の境界線レイヤー（塗りつぶしは親レイヤーに統一）
     const subSource = map.getSource('district-subpolygons') as maplibregl.GeoJSONSource | undefined;
     if (subSource) {
       subSource.setData(subFeatureCollection as GeoJSON.GeoJSON);
-      map.setPaintProperty('district-sub-fill', 'fill-color', colors.fill);
-      map.setPaintProperty('district-sub-fill', 'fill-opacity', hasSubpolygons ? 0.2 : 0);
       map.setPaintProperty('district-sub-outline', 'line-color', colors.line);
     } else {
       map.addSource('district-subpolygons', {
         type: 'geojson',
         data: subFeatureCollection as GeoJSON.GeoJSON,
       });
-      map.addLayer(
-        {
-          id: 'district-sub-fill',
-          type: 'fill',
-          source: 'district-subpolygons',
-          paint: {
-            'fill-color': colors.fill,
-            'fill-opacity': hasSubpolygons ? 0.2 : 0,
-          },
-        },
-        'district-outline'
-      );
       map.addLayer(
         {
           id: 'district-sub-outline',

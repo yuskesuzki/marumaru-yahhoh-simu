@@ -722,4 +722,55 @@ describe('◯◯ヤッホー API 統合テスト', () => {
     expect(akebono.centerLng).toBeCloseTo(1, 5);
     expect(akebono.centerLat).toBeCloseTo(0.5, 5);
   });
+
+  it('丁目あり本体＋丁目なし飛び地が混在する街区の逆ジオコーディング (#11)', async () => {
+    const createRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ loaUri: TEST_MUNICIPALITIES[0].loaUri }),
+    });
+    const project = ((await createRes.json()) as { project: ProjectSummary }).project;
+    await waitForProjectReady(app, project.id);
+
+    // あけぼのを「1丁目領域 (139.96..139.97, 35.86..35.87)」＋「丁目なし飛び地 (140.00..140.01, 35.88..35.89)」の MultiPolygon に設定
+    const mixedMulti = {
+      type: 'MultiPolygon' as const,
+      coordinates: [
+        [[[139.96, 35.86], [139.97, 35.86], [139.97, 35.87], [139.96, 35.87], [139.96, 35.86]]],
+        [[[140.0, 35.88], [140.01, 35.88], [140.01, 35.89], [140.0, 35.89], [140.0, 35.88]]],
+      ],
+    };
+    const mixedBBox = [139.96, 35.86, 140.01, 35.89];
+    db.raw
+      .prepare(
+        `UPDATE districts SET geojson = ?, bbox = ?, dissolved = 1, subpolygons_loaded = 0 WHERE project_id = ? AND name = 'あけぼの'`
+      )
+      .run(JSON.stringify(mixedMulti), JSON.stringify(mixedBBox), project.id);
+
+    // 1丁目領域内 -> 丁目付き住所が返る
+    const inChome = await app.request(
+      `/api/reverse-geocode?lat=35.865&lng=139.965&projectId=${project.id}`
+    );
+    expect(inChome.status).toBe(200);
+    expect(await inChome.json()).toEqual({
+      address: '千葉県柏市あけぼの1丁目',
+      prefecture: '千葉県',
+      municipality: '柏市',
+      town: 'あけぼの1丁目',
+      source: 'polygon',
+    });
+
+    // 丁目なし飛び地内 -> 親街区住所（丁目なし）が返る
+    const inExclave = await app.request(
+      `/api/reverse-geocode?lat=35.885&lng=140.005&projectId=${project.id}`
+    );
+    expect(inExclave.status).toBe(200);
+    expect(await inExclave.json()).toEqual({
+      address: '千葉県柏市あけぼの',
+      prefecture: '千葉県',
+      municipality: '柏市',
+      town: 'あけぼの',
+      source: 'polygon',
+    });
+  });
 });
