@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type {
   DistrictDetail,
@@ -12,6 +13,7 @@ import type {
 } from '../../shared/types.js';
 import { createApp } from '../app.js';
 import { createDatabase, type AppDatabase } from '../db.js';
+import type { ExportFeatureCollection } from '../geojson.js';
 import type { LoaFetcher } from '../loa.js';
 
 const TEST_MUNICIPALITIES: MunicipalityMaster[] = [
@@ -305,5 +307,180 @@ describe('◯◯ヤッホー API 統合テスト', () => {
 
     const photoFilesAfter = await fs.readdir(uploadsDir);
     expect(photoFilesAfter).toHaveLength(0);
+  });
+
+  it('旧スキーマの spots テーブルに対して address / phone カラムを自動マイグレーションする (#3)', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'yahhoh-migrate-'));
+    const legacyDbPath = path.join(tmpDir, 'legacy.db');
+    try {
+      const legacy = new DatabaseSync(legacyDbPath);
+      legacy.exec(`
+        CREATE TABLE projects (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL,
+          prefecture TEXT NOT NULL,
+          municipality TEXT NOT NULL,
+          loa_uri TEXT NOT NULL UNIQUE,
+          load_status TEXT NOT NULL DEFAULT 'loading',
+          load_total INTEGER NOT NULL DEFAULT 0,
+          load_done INTEGER NOT NULL DEFAULT 0,
+          load_error TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE TABLE districts (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          project_id INTEGER NOT NULL,
+          name TEXT NOT NULL,
+          full_name TEXT NOT NULL,
+          loa_uri TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'unvisited',
+          geojson TEXT NOT NULL,
+          center_lat REAL NOT NULL,
+          center_lng REAL NOT NULL,
+          bbox TEXT NOT NULL,
+          updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+          UNIQUE(project_id, loa_uri)
+        );
+        CREATE TABLE spots (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          district_id INTEGER NOT NULL,
+          project_id INTEGER NOT NULL,
+          name TEXT NOT NULL,
+          comment TEXT NOT NULL DEFAULT '',
+          lat REAL NOT NULL,
+          lng REAL NOT NULL,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        INSERT INTO projects (id, name, prefecture, municipality, loa_uri, load_status)
+        VALUES (1, '千葉県柏市', '千葉県', '柏市', 'https://uedayou.net/loa/千葉県柏市', 'ready');
+        INSERT INTO districts (id, project_id, name, full_name, loa_uri, status, geojson, center_lat, center_lng, bbox)
+        VALUES (1, 1, 'あけぼの', '千葉県柏市あけぼの', 'https://uedayou.net/loa/千葉県柏市あけぼの', 'selected', '{"type":"Polygon","coordinates":[[[139.96,35.86],[139.97,35.86],[139.97,35.87],[139.96,35.87],[139.96,35.86]]]}', 35.865, 139.965, '[139.96,35.86,139.97,35.87]');
+        INSERT INTO spots (id, district_id, project_id, name, comment, lat, lng)
+        VALUES (1, 1, 1, '既存スポット', '旧データ', 35.862, 139.963);
+      `);
+      legacy.close();
+
+      const migrated = createDatabase(legacyDbPath);
+      const row = migrated.raw
+        .prepare('SELECT name, address, phone FROM spots WHERE id = 1')
+        .get() as { name: string; address: string; phone: string };
+      expect(row).toEqual({ name: '既存スポット', address: '', phone: '' });
+      migrated.close();
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('住所・電話番号の登録更新、位置微調整API、GeoJSONエクスポート (#2, #3, #4)', async () => {
+    const createRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ loaUri: TEST_MUNICIPALITIES[0].loaUri }),
+    });
+    const project = ((await createRes.json()) as { project: ProjectSummary }).project;
+    const loaded = await waitForProjectReady(app, project.id);
+    const district = loaded.districts[0];
+
+    await app.request(`/api/districts/${district.id}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'selected' }),
+    });
+
+    // 住所・電話番号付きで訪問地点を作成
+    const fd = new FormData();
+    fd.append('name', '東葛ラーメン');
+    fd.append('address', '千葉県柏市あけぼの1-2-3');
+    fd.append('phone', '04-7100-1234');
+    fd.append('comment', '醤油がうまい');
+    fd.append('lat', '35.862');
+    fd.append('lng', '139.963');
+    fd.append('photos', new File([Buffer.from('fake-img')], 'ramen.jpg', { type: 'image/jpeg' }));
+
+    const createSpotRes = await app.request(`/api/districts/${district.id}/spots`, {
+      method: 'POST',
+      body: fd,
+    });
+    expect(createSpotRes.status).toBe(201);
+    const created = ((await createSpotRes.json()) as { spot: SpotItem }).spot;
+    expect(created.address).toBe('千葉県柏市あけぼの1-2-3');
+    expect(created.phone).toBe('04-7100-1234');
+
+    // PATCH /api/spots/:id/location で位置微調整
+    const badLoc = await app.request(`/api/spots/${created.id}/location`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ lat: 999, lng: 139.96 }),
+    });
+    expect(badLoc.status).toBe(400);
+
+    const moveRes = await app.request(`/api/spots/${created.id}/location`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ lat: 35.8645, lng: 139.9655 }),
+    });
+    expect(moveRes.status).toBe(200);
+    const moved = ((await moveRes.json()) as { spot: SpotItem }).spot;
+    expect(moved.lat).toBeCloseTo(35.8645, 6);
+    expect(moved.lng).toBeCloseTo(139.9655, 6);
+
+    // PUT /api/spots/:id で住所・電話番号・座標を更新
+    const updFd = new FormData();
+    updFd.append('name', '東葛ラーメン本店');
+    updFd.append('address', '千葉県柏市あけぼの2-3-4');
+    updFd.append('phone', '04-7100-9999');
+    updFd.append('comment', '移転後');
+    updFd.append('lat', '35.865');
+    updFd.append('lng', '139.966');
+    const updRes = await app.request(`/api/spots/${created.id}`, {
+      method: 'PUT',
+      body: updFd,
+    });
+    expect(updRes.status).toBe(200);
+    const updated = ((await updRes.json()) as { spot: SpotItem }).spot;
+    expect(updated.address).toBe('千葉県柏市あけぼの2-3-4');
+    expect(updated.phone).toBe('04-7100-9999');
+    expect(updated.lat).toBeCloseTo(35.865, 6);
+    expect(updated.lng).toBeCloseTo(139.966, 6);
+
+    // プロジェクト GeoJSON エクスポート（全2街区 + 1訪問地点 = 3 features）
+    const projExport = await app.request(`/api/projects/${project.id}/export/geojson`);
+    expect(projExport.status).toBe(200);
+    expect(projExport.headers.get('content-type')).toContain('application/geo+json');
+    expect(projExport.headers.get('content-disposition')).toContain('attachment;');
+    expect(projExport.headers.get('content-disposition')).toContain(`project-${project.id}.geojson`);
+
+    const projGeo = (await projExport.json()) as ExportFeatureCollection;
+    expect(projGeo.type).toBe('FeatureCollection');
+    expect(projGeo.features).toHaveLength(3);
+    expect(projGeo.features.filter((f) => f.properties.featureType === 'district')).toHaveLength(2);
+    const projSpot = projGeo.features.find((f) => f.properties.featureType === 'spot');
+    expect(projSpot?.geometry).toEqual({ type: 'Point', coordinates: [139.966, 35.865] });
+    expect(projSpot?.properties.address).toBe('千葉県柏市あけぼの2-3-4');
+    expect(projSpot?.properties.phone).toBe('04-7100-9999');
+    expect(projSpot?.properties.photoCount).toBe(1);
+
+    // 街区 GeoJSON エクスポート（1街区 + 1訪問地点 = 2 features）
+    const distExport = await app.request(`/api/districts/${district.id}/export/geojson`);
+    expect(distExport.status).toBe(200);
+    expect(distExport.headers.get('content-type')).toContain('application/geo+json');
+    expect(distExport.headers.get('content-disposition')).toContain(`district-${district.id}.geojson`);
+    const distGeo = (await distExport.json()) as ExportFeatureCollection;
+    expect(distGeo.features).toHaveLength(2);
+
+    // ロケ完了時は PATCH /api/spots/:id/location が 400 でブロックされる
+    await app.request(`/api/districts/${district.id}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'completed' }),
+    });
+    const blockedMove = await app.request(`/api/spots/${created.id}/location`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ lat: 35.861, lng: 139.961 }),
+    });
+    expect(blockedMove.status).toBe(400);
   });
 });

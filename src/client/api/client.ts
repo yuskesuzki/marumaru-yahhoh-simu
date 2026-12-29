@@ -125,4 +125,61 @@ export const api = {
   deleteSpot(spotId: number): Promise<{ deleted: true; id: number }> {
     return request(`/api/spots/${spotId}`, { method: 'DELETE' });
   },
+
+  updateSpotLocation(spotId: number, lat: number, lng: number): Promise<SpotItem> {
+    return request<{ spot: SpotItem }>(`/api/spots/${spotId}/location`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ lat, lng }),
+    }).then((r) => r.spot);
+  },
+
+  async downloadProjectGeoJson(projectId: number, fallbackFilename: string): Promise<void> {
+    await downloadGeoJson(`/api/projects/${projectId}/export/geojson`, fallbackFilename);
+  },
+
+  async downloadDistrictGeoJson(districtId: number, fallbackFilename: string): Promise<void> {
+    await downloadGeoJson(`/api/districts/${districtId}/export/geojson`, fallbackFilename);
+  },
 };
+
+function parseDownloadFilename(contentDisposition: string | null, fallback: string): string {
+  if (contentDisposition) {
+    const utf8Match = contentDisposition.match(/filename\*=UTF-8''([^;\n]+)/i);
+    if (utf8Match?.[1]) {
+      try {
+        return decodeURIComponent(utf8Match[1]);
+      } catch {
+        // fallback へ
+      }
+    }
+    const asciiMatch = contentDisposition.match(/filename="([^"]+)"/i);
+    if (asciiMatch?.[1]) {
+      return asciiMatch[1];
+    }
+  }
+  return fallback;
+}
+
+async function downloadGeoJson(url: string, fallbackFilename: string): Promise<void> {
+  const res = await fetch(url);
+  if (!res.ok) {
+    const data = await res.json().catch(() => null);
+    const message =
+      data && typeof data === 'object' && 'error' in data && typeof data.error === 'string'
+        ? data.error
+        : `エクスポートに失敗しました (HTTP ${res.status})`;
+    throw new ApiError(message, res.status, data);
+  }
+
+  const blob = await res.blob();
+  const filename = parseDownloadFilename(res.headers.get('content-disposition'), fallbackFilename);
+  const objectUrl = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = objectUrl;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+}

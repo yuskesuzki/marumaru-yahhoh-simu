@@ -19,8 +19,11 @@
 - **街歩き地図モード**
   - MapLibre GL JS を使用し、背景地図（OpenStreetMap / 地理院地図: 標準・淡色・写真）を街区ポリゴンを保持したまま切り替え
   - 現在位置表示（`flyTo` 移動）および街区全体へ戻るボタン
-  - 地図タップで訪問地点（場所名・コメント・複数写真）を登録、ピンタップで編集・確認付き削除
-  - 「ロケ完了」で新規登録・編集・削除をロック、「ロケ再開」で再編集可能
+  - 地図タップで訪問地点（場所名・住所・電話番号・コメント・複数写真）を登録、ピンタップで編集・位置微調整（ドラッグまたは地図タップ）・確認付き削除
+  - 住所入力欄から Geolonia Community Geocoder でジオコーディングし、該当位置へ移動してピンを登録
+  - 「ロケ完了」で新規登録・編集・位置変更・削除をロック、「ロケ再開」で再編集可能
+- **GIS向け GeoJSON エクスポート**
+  - 市区町村プロジェクト（一覧・街区表示モード）からは市区町村一式、街歩き地図モードからは街区一式を GeoJSON（街区ポリゴン＋訪問地点Pointを統合）としてダウンロード可能
 
 ## 技術スタック
 
@@ -77,6 +80,7 @@ npm run fetch:municipalities
 ## 利用データ・出典
 
 - **街区・市区町村ポリゴンデータ**: [住所LOD (Linked Open Addresses Japan)](https://uedayou.net/loa/)
+- **ジオコーディング**: [Geolonia Community Geocoder](https://github.com/geolonia/community-geocoder)
 - **背景地図タイル**:
   - [OpenStreetMap](https://www.openstreetmap.org/) (`© OpenStreetMap contributors`)
   - [国土地理院タイル](https://maps.gsi.go.jp/development/ichiran.html) (`© 国土地理院`)

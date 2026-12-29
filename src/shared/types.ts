@@ -45,6 +45,8 @@ export interface SpotItem {
   districtId: number;
   projectId: number;
   name: string;
+  address: string;
+  phone: string;
   comment: string;
   lat: number;
   lng: number;

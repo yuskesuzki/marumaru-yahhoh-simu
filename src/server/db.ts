@@ -69,6 +69,8 @@ export function createDatabase(dbPath: string): AppDatabase {
       district_id INTEGER NOT NULL REFERENCES districts(id) ON DELETE CASCADE,
       project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
       name TEXT NOT NULL,
+      address TEXT NOT NULL DEFAULT '',
+      phone TEXT NOT NULL DEFAULT '',
       comment TEXT NOT NULL DEFAULT '',
       lat REAL NOT NULL,
       lng REAL NOT NULL,
@@ -90,6 +92,16 @@ export function createDatabase(dbPath: string): AppDatabase {
 
     CREATE INDEX IF NOT EXISTS idx_spot_photos_spot_id ON spot_photos(spot_id);
   `);
+
+  // 既存DB向けマイグレーション: spots テーブルに address / phone カラムを追加
+  const spotColumns = db.prepare('PRAGMA table_info(spots)').all() as unknown as Array<{ name: string }>;
+  const existingColumnNames = new Set(spotColumns.map((col) => col.name));
+  if (!existingColumnNames.has('address')) {
+    db.exec("ALTER TABLE spots ADD COLUMN address TEXT NOT NULL DEFAULT '';");
+  }
+  if (!existingColumnNames.has('phone')) {
+    db.exec("ALTER TABLE spots ADD COLUMN phone TEXT NOT NULL DEFAULT '';");
+  }
 
   return {
     raw: db,

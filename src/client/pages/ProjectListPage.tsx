@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import {
   ChevronRight,
   Compass,
+  Download,
   Loader2,
   MapPin,
   Plus,
@@ -24,6 +25,7 @@ export function ProjectListPage() {
   const [creating, setCreating] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<ProjectSummary | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [exportingId, setExportingId] = useState<number | null>(null);
 
   const loadProjects = useCallback(async (silent = false) => {
     try {
@@ -93,6 +95,19 @@ export function ProjectListPage() {
       showToast(err instanceof Error ? err.message : '削除に失敗しました', 'error');
     } finally {
       setDeleting(false);
+    }
+  };
+
+  const handleExportProject = async (project: ProjectSummary) => {
+    if (exportingId !== null) return;
+    setExportingId(project.id);
+    try {
+      await api.downloadProjectGeoJson(project.id, `${project.name}.geojson`);
+      showToast(`「${project.name}」のGeoJSONを出力しました`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'GeoJSON出力に失敗しました', 'error');
+    } finally {
+      setExportingId(null);
     }
   };
 
@@ -269,6 +284,23 @@ export function ProjectListPage() {
                         </>
                       )}
                     </button>
+
+                    {project.loadStatus === 'ready' && (
+                      <button
+                        type="button"
+                        onClick={() => handleExportProject(project)}
+                        disabled={exportingId === project.id}
+                        className="flex w-12 shrink-0 items-center justify-center border-l border-slate-100 text-slate-400 transition hover:bg-orange-50 hover:text-orange-600 disabled:opacity-50"
+                        aria-label={`${project.name} をGeoJSONで出力`}
+                        title="GeoJSONエクスポート"
+                      >
+                        {exportingId === project.id ? (
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                        ) : (
+                          <Download className="h-4 w-4" />
+                        )}
+                      </button>
+                    )}
 
                     <button
                       type="button"

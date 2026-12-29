@@ -4,18 +4,24 @@ import maplibregl, { type Map as MapLibreMap, type Marker, type StyleSpecificati
 import {
   AlertCircle,
   ArrowLeft,
+  Check,
   CheckCircle2,
   Crosshair,
+  Download,
   Loader2,
   Lock,
   MapPin,
+  Move,
   PlayCircle,
+  Search,
   Target,
+  X,
 } from 'lucide-react';
 import type { DistrictDetail, DistrictStatus, SpotItem } from '../../shared/types';
 import { api } from '../api/client';
 import { SpotDialog } from '../components/SpotDialog';
 import { useToast } from '../components/Toast';
+import { geocodeAddress } from '../utils/geocoder';
 
 type BaseMapId = 'osm' | 'gsi-std' | 'gsi-pale' | 'gsi-photo';
 
@@ -70,15 +76,19 @@ function createCombinedMapStyle(initialBaseMap: BaseMapId): StyleSpecification {
   };
 }
 
-function createPinElement(label: string, variant: 'saved' | 'temp'): HTMLElement {
+function createPinElement(label: string, variant: 'saved' | 'temp' | 'moving'): HTMLElement {
   const wrapper = document.createElement('button');
   wrapper.type = 'button';
-  wrapper.className = 'group relative flex flex-col items-center cursor-pointer focus:outline-none';
+  wrapper.className = `group relative flex flex-col items-center focus:outline-none ${
+    variant === 'moving' ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'
+  }`;
   wrapper.setAttribute('aria-label', label);
 
-  const color = variant === 'temp' ? '#2563eb' : '#ea580c';
+  const color = variant === 'saved' ? '#ea580c' : '#2563eb';
   wrapper.innerHTML = `
-    <span style="transform-origin: bottom center; transition: transform 150ms;" class="block group-hover:scale-110">
+    <span style="transform-origin: bottom center; transition: transform 150ms;" class="block ${
+      variant === 'moving' ? 'scale-110' : 'group-hover:scale-110'
+    }">
       <svg width="32" height="40" viewBox="0 0 32 40" fill="none" xmlns="http://www.w3.org/2000/svg" style="filter: drop-shadow(0 2px 4px rgba(0,0,0,0.35));">
         <path d="M16 38C16 38 4 24.5 4 14.5C4 7.87 9.37 2.5 16 2.5C22.63 2.5 28 7.87 28 14.5C28 24.5 16 38 16 38Z" fill="${color}" stroke="#FFFFFF" stroke-width="2.5"/>
         <circle cx="16" cy="14.5" r="5" fill="#FFFFFF"/>
@@ -87,7 +97,9 @@ function createPinElement(label: string, variant: 'saved' | 'temp'): HTMLElement
     ${
       variant === 'saved'
         ? `<span style="position:absolute; top:38px; white-space:nowrap; max-width:140px; overflow:hidden; text-overflow:ellipsis;" class="rounded-md bg-white/95 px-1.5 py-0.5 text-[11px] font-bold text-slate-900 shadow border border-slate-200">${escapeHtml(label)}</span>`
-        : ''
+        : variant === 'moving'
+          ? `<span style="position:absolute; top:40px; white-space:nowrap;" class="rounded-md bg-blue-600 px-1.5 py-0.5 text-[10px] font-bold text-white shadow">移動中</span>`
+          : ''
     }
   `;
   return wrapper;
@@ -111,6 +123,13 @@ function districtPolygonColors(status: DistrictStatus): { fill: string; line: st
   return { fill: '#f97316', line: '#c2410c' };
 }
 
+interface MovingState {
+  spot: SpotItem;
+  lat: number;
+  lng: number;
+  saving: boolean;
+}
+
 export function WalkMapPage() {
   const { projectId, districtId } = useParams<{ projectId: string; districtId: string }>();
   const navigate = useNavigate();
@@ -125,6 +144,14 @@ export function WalkMapPage() {
   const [baseMap, setBaseMap] = useState<BaseMapId>('osm');
   const [statusUpdating, setStatusUpdating] = useState(false);
   const [locating, setLocating] = useState(false);
+  const [exporting, setExporting] = useState(false);
+
+  // Issue #1: 住所ジオコーディング
+  const [searchAddress, setSearchAddress] = useState('');
+  const [geocoding, setGeocoding] = useState(false);
+
+  // Issue #2: ピン位置微調整モード
+  const [movingState, setMovingState] = useState<MovingState | null>(null);
 
   // ダイアログ状態
   const [dialogState, setDialogState] = useState<{
@@ -132,16 +159,19 @@ export function WalkMapPage() {
     mode: 'create' | 'edit';
     lat: number;
     lng: number;
+    initialAddress: string;
     spot: SpotItem | null;
-  }>({ open: false, mode: 'create', lat: 0, lng: 0, spot: null });
+  }>({ open: false, mode: 'create', lat: 0, lng: 0, initialAddress: '', spot: null });
 
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<MapLibreMap | null>(null);
   const mapReadyRef = useRef(false);
   const spotMarkersRef = useRef<Marker[]>([]);
   const tempMarkerRef = useRef<Marker | null>(null);
+  const movingMarkerRef = useRef<Marker | null>(null);
   const userMarkerRef = useRef<Marker | null>(null);
   const statusRef = useRef<DistrictStatus>('unvisited');
+  const movingStateRef = useRef<MovingState | null>(null);
 
   const isCompleted = district?.status === 'completed';
 
@@ -150,6 +180,10 @@ export function WalkMapPage() {
       statusRef.current = district.status;
     }
   }, [district]);
+
+  useEffect(() => {
+    movingStateRef.current = movingState;
+  }, [movingState]);
 
   const fetchDistrict = useCallback(async () => {
     if (!Number.isInteger(numericDistrictId) || numericDistrictId <= 0) {
@@ -219,6 +253,16 @@ export function WalkMapPage() {
     }
   }, []);
 
+  const placeTempMarker = useCallback((map: MapLibreMap, lng: number, lat: number) => {
+    tempMarkerRef.current?.remove();
+    tempMarkerRef.current = new maplibregl.Marker({
+      element: createPinElement('新しい訪問地点', 'temp'),
+      anchor: 'bottom',
+    })
+      .setLngLat([lng, lat])
+      .addTo(map);
+  }, []);
+
   // MapLibre 初期化（1回のみ）
   useEffect(() => {
     if (!district || !mapContainerRef.current || mapRef.current) return;
@@ -255,26 +299,29 @@ export function WalkMapPage() {
       const target = e.originalEvent.target as HTMLElement | null;
       if (target?.closest('.maplibregl-marker')) return;
 
+      const { lng, lat } = e.lngLat;
+
+      // 移動モード中は新規登録せず、移動用マーカーの位置を更新
+      const currentMoving = movingStateRef.current;
+      if (currentMoving) {
+        if (currentMoving.saving) return;
+        movingMarkerRef.current?.setLngLat([lng, lat]);
+        setMovingState((prev) => (prev ? { ...prev, lat, lng } : null));
+        return;
+      }
+
       if (statusRef.current === 'completed') {
         showToast('ロケ完了済みのため新規登録はできません。「ロケ再開」を押してください。', 'info');
         return;
       }
 
-      const { lng, lat } = e.lngLat;
-
-      tempMarkerRef.current?.remove();
-      tempMarkerRef.current = new maplibregl.Marker({
-        element: createPinElement('新しい訪問地点', 'temp'),
-        anchor: 'bottom',
-      })
-        .setLngLat([lng, lat])
-        .addTo(map);
-
+      placeTempMarker(map, lng, lat);
       setDialogState({
         open: true,
         mode: 'create',
         lat,
         lng,
+        initialAddress: '',
         spot: null,
       });
     });
@@ -282,6 +329,8 @@ export function WalkMapPage() {
     return () => {
       tempMarkerRef.current?.remove();
       tempMarkerRef.current = null;
+      movingMarkerRef.current?.remove();
+      movingMarkerRef.current = null;
       userMarkerRef.current?.remove();
       userMarkerRef.current = null;
       spotMarkersRef.current.forEach((m) => m.remove());
@@ -312,32 +361,71 @@ export function WalkMapPage() {
     }
   }, [baseMap]);
 
-  // 訪問地点ピンの同期
+  // 訪問地点ピンの同期（移動中のピンは除外）
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !district) return;
 
+    const movingSpotId = movingState?.spot.id ?? null;
+
     spotMarkersRef.current.forEach((m) => m.remove());
-    spotMarkersRef.current = district.spots.map((spot) => {
-      const el = createPinElement(spot.name, 'saved');
-      el.addEventListener('click', (e) => {
-        e.stopPropagation();
-        tempMarkerRef.current?.remove();
-        tempMarkerRef.current = null;
-        setDialogState({
-          open: true,
-          mode: 'edit',
-          lat: spot.lat,
-          lng: spot.lng,
-          spot,
+    spotMarkersRef.current = district.spots
+      .filter((spot) => spot.id !== movingSpotId)
+      .map((spot) => {
+        const el = createPinElement(spot.name, 'saved');
+        el.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (movingStateRef.current) return;
+          tempMarkerRef.current?.remove();
+          tempMarkerRef.current = null;
+          setDialogState({
+            open: true,
+            mode: 'edit',
+            lat: spot.lat,
+            lng: spot.lng,
+            initialAddress: '',
+            spot,
+          });
         });
+
+        return new maplibregl.Marker({ element: el, anchor: 'bottom' })
+          .setLngLat([spot.lng, spot.lat])
+          .addTo(map);
+      });
+  }, [district, movingState?.spot.id]);
+
+  // 移動モード用マーカーの管理
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    if (!movingState) {
+      movingMarkerRef.current?.remove();
+      movingMarkerRef.current = null;
+      return;
+    }
+
+    if (!movingMarkerRef.current) {
+      const el = createPinElement(`${movingState.spot.name}（移動中）`, 'moving');
+      const marker = new maplibregl.Marker({
+        element: el,
+        anchor: 'bottom',
+        draggable: true,
+      })
+        .setLngLat([movingState.lng, movingState.lat])
+        .addTo(map);
+
+      marker.on('dragend', () => {
+        const lngLat = marker.getLngLat();
+        setMovingState((prev) =>
+          prev ? { ...prev, lat: lngLat.lat, lng: lngLat.lng } : null
+        );
       });
 
-      return new maplibregl.Marker({ element: el, anchor: 'bottom' })
-        .setLngLat([spot.lng, spot.lat])
-        .addTo(map);
-    });
-  }, [district]);
+      movingMarkerRef.current = marker;
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [movingState?.spot.id]);
 
   const handleCloseDialog = () => {
     tempMarkerRef.current?.remove();
@@ -375,8 +463,124 @@ export function WalkMapPage() {
     handleCloseDialog();
   };
 
+  // Issue #2: 編集ダイアログから位置微調整モードに入る
+  const handleStartMove = (spot: SpotItem) => {
+    tempMarkerRef.current?.remove();
+    tempMarkerRef.current = null;
+    setDialogState((prev) => ({ ...prev, open: false }));
+    setMovingState({
+      spot,
+      lat: spot.lat,
+      lng: spot.lng,
+      saving: false,
+    });
+    mapRef.current?.flyTo({
+      center: [spot.lng, spot.lat],
+      zoom: Math.max(mapRef.current.getZoom(), 17),
+      essential: true,
+    });
+  };
+
+  const handleCancelMove = () => {
+    if (movingState?.saving) return;
+    movingMarkerRef.current?.remove();
+    movingMarkerRef.current = null;
+    setMovingState(null);
+  };
+
+  const handleConfirmMove = async () => {
+    if (!movingState || movingState.saving) return;
+    setMovingState((prev) => (prev ? { ...prev, saving: true } : null));
+    try {
+      const updated = await api.updateSpotLocation(
+        movingState.spot.id,
+        movingState.lat,
+        movingState.lng
+      );
+      setDistrict((prev) =>
+        prev
+          ? {
+              ...prev,
+              spots: prev.spots.map((s) => (s.id === updated.id ? updated : s)),
+            }
+          : prev
+      );
+      movingMarkerRef.current?.remove();
+      movingMarkerRef.current = null;
+      setMovingState(null);
+      showToast(`「${updated.name}」の位置を更新しました`, 'success');
+    } catch (err) {
+      setMovingState((prev) => (prev ? { ...prev, saving: false } : null));
+      showToast(err instanceof Error ? err.message : '位置の更新に失敗しました', 'error');
+    }
+  };
+
+  // Issue #1: 住所ジオコーディング検索
+  const handleGeocodeSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const map = mapRef.current;
+    if (!district || !map || geocoding) return;
+
+    if (isCompleted) {
+      showToast('ロケ完了済みのため新規登録はできません。「ロケ再開」を押してください。', 'info');
+      return;
+    }
+    if (movingState) {
+      showToast('先にピンの位置微調整を確定またはキャンセルしてください。', 'info');
+      return;
+    }
+
+    const query = searchAddress.trim();
+    if (!query) {
+      showToast('検索する住所を入力してください。', 'info');
+      return;
+    }
+
+    setGeocoding(true);
+    try {
+      const result = await geocodeAddress(query, `${district.prefecture}${district.municipality}`);
+      map.flyTo({
+        center: [result.lng, result.lat],
+        zoom: Math.max(map.getZoom(), 17),
+        essential: true,
+      });
+      placeTempMarker(map, result.lng, result.lat);
+      setDialogState({
+        open: true,
+        mode: 'create',
+        lat: result.lat,
+        lng: result.lng,
+        initialAddress: query,
+        spot: null,
+      });
+      showToast('住所の位置にピンを立てました', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'ジオコーディングに失敗しました', 'error');
+    } finally {
+      setGeocoding(false);
+    }
+  };
+
+  // Issue #4: GeoJSON エクスポート
+  const handleExportGeoJson = async () => {
+    if (!district || exporting) return;
+    setExporting(true);
+    try {
+      await api.downloadDistrictGeoJson(district.id, `${district.fullName}.geojson`);
+      showToast(`「${district.fullName}」のGeoJSONを出力しました`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'GeoJSON出力に失敗しました', 'error');
+    } finally {
+      setExporting(false);
+    }
+  };
+
   const handleToggleComplete = async () => {
     if (!district || statusUpdating) return;
+    if (movingState) {
+      showToast('先にピンの位置微調整を確定またはキャンセルしてください。', 'info');
+      return;
+    }
     const nextStatus: DistrictStatus = district.status === 'completed' ? 'selected' : 'completed';
     setStatusUpdating(true);
     try {
@@ -520,30 +724,92 @@ export function WalkMapPage() {
             </div>
           </div>
 
-          {/* ロケ完了 / ロケ再開ボタン */}
-          <button
-            type="button"
-            onClick={handleToggleComplete}
-            disabled={statusUpdating}
-            className={`inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl px-3.5 text-xs font-extrabold text-white shadow-sm transition active:scale-[0.98] disabled:opacity-60 sm:text-sm ${
-              isCompleted
-                ? 'bg-amber-500 hover:bg-amber-600'
-                : 'bg-emerald-600 hover:bg-emerald-700'
-            }`}
-          >
-            {isCompleted ? (
-              <>
-                <PlayCircle className="h-4 w-4" />
-                ロケ再開
-              </>
-            ) : (
-              <>
-                <CheckCircle2 className="h-4 w-4" />
-                ロケ完了
-              </>
-            )}
-          </button>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {/* GeoJSON エクスポートボタン */}
+            <button
+              type="button"
+              onClick={handleExportGeoJson}
+              disabled={exporting}
+              className="inline-flex h-9 items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 text-xs font-bold text-slate-700 shadow-sm hover:bg-slate-50 disabled:opacity-50 sm:px-3"
+              aria-label="街区データをGeoJSONで出力"
+              title="街区データをGeoJSONでエクスポート"
+            >
+              {exporting ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Download className="h-4 w-4" />
+              )}
+              <span className="hidden sm:inline">GeoJSON</span>
+            </button>
+
+            {/* ロケ完了 / ロケ再開ボタン */}
+            <button
+              type="button"
+              onClick={handleToggleComplete}
+              disabled={statusUpdating}
+              className={`inline-flex h-9 items-center gap-1.5 rounded-xl px-3 text-xs font-extrabold text-white shadow-sm transition active:scale-[0.98] disabled:opacity-60 sm:px-3.5 sm:text-sm ${
+                isCompleted
+                  ? 'bg-amber-500 hover:bg-amber-600'
+                  : 'bg-emerald-600 hover:bg-emerald-700'
+              }`}
+            >
+              {isCompleted ? (
+                <>
+                  <PlayCircle className="h-4 w-4" />
+                  ロケ再開
+                </>
+              ) : (
+                <>
+                  <CheckCircle2 className="h-4 w-4" />
+                  ロケ完了
+                </>
+              )}
+            </button>
+          </div>
         </div>
+
+        {/* Issue #1: 住所検索バー */}
+        {!isCompleted && !movingState && (
+          <form
+            onSubmit={handleGeocodeSubmit}
+            className="flex items-center gap-2 border-t border-slate-100 bg-slate-50/80 px-3 py-2 sm:px-4"
+          >
+            <div className="relative flex-1">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+              <input
+                type="text"
+                value={searchAddress}
+                disabled={geocoding}
+                onChange={(e) => setSearchAddress(e.target.value)}
+                placeholder={`住所で検索してピンを立てる（例: ${district.municipality}${district.name}1-1）`}
+                aria-label="お店の住所を検索"
+                className="h-9 w-full rounded-xl border border-slate-200 bg-white pl-9 pr-8 text-sm text-slate-900 outline-none focus:border-orange-500 focus:ring-2 focus:ring-orange-500/20 disabled:opacity-60"
+              />
+              {searchAddress && (
+                <button
+                  type="button"
+                  onClick={() => setSearchAddress('')}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 rounded-full p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+                  aria-label="検索語をクリア"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+            <button
+              type="submit"
+              disabled={geocoding || !searchAddress.trim()}
+              className="inline-flex h-9 shrink-0 items-center justify-center gap-1 rounded-xl bg-orange-500 px-3 text-xs font-extrabold text-white shadow-sm transition hover:bg-orange-600 active:scale-[0.98] disabled:cursor-not-allowed disabled:bg-slate-300 sm:px-4"
+            >
+              {geocoding ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <MapPin className="h-3.5 w-3.5" />
+              )}
+              <span>検索</span>
+            </button>
+          </form>
+        )}
 
         {/* ロケ完了ロック通知バナー */}
         {isCompleted && (
@@ -558,51 +824,98 @@ export function WalkMapPage() {
       <main className="relative flex-1 overflow-hidden">
         <div ref={mapContainerRef} className="h-full w-full" />
 
-        {/* 左上: 背景地図切替セレクトボックス */}
-        <div className="absolute left-3 top-3 z-10 flex items-center gap-2">
-          <select
-            value={baseMap}
-            onChange={(e) => setBaseMap(e.target.value as BaseMapId)}
-            aria-label="背景地図を選択"
-            className="h-10 rounded-xl border border-slate-200 bg-white/95 px-3 text-xs font-bold text-slate-800 shadow-md backdrop-blur outline-none focus:border-orange-500 sm:text-sm"
-          >
-            {BASE_MAPS.map((bm) => (
-              <option key={bm.id} value={bm.id}>
-                {bm.label}
-              </option>
-            ))}
-          </select>
-        </div>
+        {/* Issue #2: 位置微調整モードのフローティングバー */}
+        {movingState && (
+          <div className="absolute inset-x-3 top-3 z-20 mx-auto max-w-lg rounded-2xl border border-blue-200 bg-white/95 p-3 shadow-xl backdrop-blur">
+            <div className="flex items-start gap-2">
+              <Move className="mt-0.5 h-4 w-4 shrink-0 text-blue-600" />
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-xs font-extrabold text-slate-900 sm:text-sm">
+                  「{movingState.spot.name}」の位置を微調整中
+                </p>
+                <p className="text-[11px] font-medium text-slate-600">
+                  青いピンをドラッグ、または地図をタップして移動してください
+                </p>
+                <p className="mt-0.5 text-[10px] font-mono text-slate-400">
+                  {movingState.lat.toFixed(6)}, {movingState.lng.toFixed(6)}
+                </p>
+              </div>
+            </div>
+            <div className="mt-2.5 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={handleCancelMove}
+                disabled={movingState.saving}
+                className="h-9 rounded-xl border border-slate-300 bg-white px-3.5 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              >
+                キャンセル
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmMove}
+                disabled={movingState.saving}
+                className="inline-flex h-9 items-center gap-1 rounded-xl bg-blue-600 px-4 text-xs font-extrabold text-white shadow-sm hover:bg-blue-700 disabled:opacity-60"
+              >
+                {movingState.saving ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Check className="h-3.5 w-3.5" />
+                )}
+                この位置で確定
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* 左上: 背景地図切替セレクトボックス（移動モード中は非表示で視認性確保） */}
+        {!movingState && (
+          <div className="absolute left-3 top-3 z-10 flex items-center gap-2">
+            <select
+              value={baseMap}
+              onChange={(e) => setBaseMap(e.target.value as BaseMapId)}
+              aria-label="背景地図を選択"
+              className="h-10 rounded-xl border border-slate-200 bg-white/95 px-3 text-xs font-bold text-slate-800 shadow-md backdrop-blur outline-none focus:border-orange-500 sm:text-sm"
+            >
+              {BASE_MAPS.map((bm) => (
+                <option key={bm.id} value={bm.id}>
+                  {bm.label}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
 
         {/* 右上: 現在位置 & 街区に戻るボタン */}
-        <div className="absolute right-3 top-3 z-10 flex flex-col gap-2">
-          <button
-            type="button"
-            onClick={handleLocateMe}
-            disabled={locating}
-            className="flex h-11 w-11 items-center justify-center rounded-xl border border-slate-200 bg-white/95 text-blue-600 shadow-md backdrop-blur transition hover:bg-blue-50 active:scale-95 disabled:opacity-60"
-            aria-label="現在位置を表示"
-            title="現在位置へ移動"
-          >
-            {locating ? (
-              <Loader2 className="h-5 w-5 animate-spin" />
-            ) : (
-              <Crosshair className="h-5 w-5" />
-            )}
-          </button>
-          <button
-            type="button"
-            onClick={handleFitDistrict}
-            className="flex h-11 w-11 items-center justify-center rounded-xl border border-slate-200 bg-white/95 text-slate-700 shadow-md backdrop-blur transition hover:bg-slate-50 active:scale-95"
-            aria-label="街区全体を表示"
-            title="街区全体に戻る"
-          >
-            <Target className="h-5 w-5" />
-          </button>
-        </div>
+        {!movingState && (
+          <div className="absolute right-3 top-3 z-10 flex flex-col gap-2">
+            <button
+              type="button"
+              onClick={handleLocateMe}
+              disabled={locating}
+              className="flex h-11 w-11 items-center justify-center rounded-xl border border-slate-200 bg-white/95 text-blue-600 shadow-md backdrop-blur transition hover:bg-blue-50 active:scale-95 disabled:opacity-60"
+              aria-label="現在位置を表示"
+              title="現在位置へ移動"
+            >
+              {locating ? (
+                <Loader2 className="h-5 w-5 animate-spin" />
+              ) : (
+                <Crosshair className="h-5 w-5" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={handleFitDistrict}
+              className="flex h-11 w-11 items-center justify-center rounded-xl border border-slate-200 bg-white/95 text-slate-700 shadow-md backdrop-blur transition hover:bg-slate-50 active:scale-95"
+              aria-label="街区全体を表示"
+              title="街区全体に戻る"
+            >
+              <Target className="h-5 w-5" />
+            </button>
+          </div>
+        )}
 
         {/* 下部中央ヒント */}
-        {!isCompleted && (
+        {!isCompleted && !movingState && (
           <div className="pointer-events-none absolute bottom-4 left-3 z-10 inline-flex items-center gap-1.5 rounded-xl bg-white/90 px-3 py-1.5 text-xs font-semibold text-slate-700 shadow-md backdrop-blur">
             <MapPin className="h-3.5 w-3.5 text-orange-500" />
             地図をタップして訪問地点を記録
@@ -617,10 +930,12 @@ export function WalkMapPage() {
         readOnly={isCompleted}
         lat={dialogState.lat}
         lng={dialogState.lng}
+        initialAddress={dialogState.initialAddress}
         spot={dialogState.spot}
         onClose={handleCloseDialog}
         onSave={handleSaveSpot}
         onDelete={handleDeleteSpot}
+        onStartMove={handleStartMove}
       />
     </div>
   );

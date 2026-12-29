@@ -3,6 +3,7 @@ import { useNavigate, useParams } from 'react-router-dom';
 import {
   AlertCircle,
   ArrowLeft,
+  Download,
   List,
   Loader2,
   MapPin,
@@ -36,6 +37,7 @@ export function DistrictMapPage() {
   const [drawerSearch, setDrawerSearch] = useState('');
   const [drawerFilter, setDrawerFilter] = useState<FilterStatus>('all');
   const [reloading, setReloading] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [lastSelectedId, setLastSelectedId] = useState<number | null>(null);
 
   const fetchProject = useCallback(async (silent = false) => {
@@ -117,6 +119,19 @@ export function DistrictMapPage() {
       showToast(err instanceof Error ? err.message : '再取得に失敗しました', 'error');
     } finally {
       setReloading(false);
+    }
+  };
+
+  const handleExportGeoJson = async () => {
+    if (!project || exporting) return;
+    setExporting(true);
+    try {
+      await api.downloadProjectGeoJson(project.id, `${project.name}.geojson`);
+      showToast(`「${project.name}」のGeoJSONを出力しました`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'GeoJSON出力に失敗しました', 'error');
+    } finally {
+      setExporting(false);
     }
   };
 
@@ -221,10 +236,24 @@ export function DistrictMapPage() {
               <button
                 type="button"
                 onClick={() => setResetOpen(true)}
-                className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 text-xs font-bold text-slate-700 transition hover:bg-slate-100 sm:text-sm"
+                className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 text-xs font-bold text-slate-700 transition hover:bg-slate-100 sm:px-3.5 sm:text-sm"
               >
                 <RotateCcw className="h-4 w-4" />
-                ロケ地リセット
+                <span className="hidden sm:inline">ロケ地</span>リセット
+              </button>
+              <button
+                type="button"
+                onClick={handleExportGeoJson}
+                disabled={exporting}
+                className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 text-xs font-bold text-slate-700 transition hover:bg-slate-100 disabled:opacity-50 sm:px-3.5 sm:text-sm"
+                title="市区町村プロジェクト一式をGeoJSONで出力"
+              >
+                {exporting ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Download className="h-4 w-4" />
+                )}
+                <span>GeoJSON<span className="hidden sm:inline">出力</span></span>
               </button>
             </div>
 

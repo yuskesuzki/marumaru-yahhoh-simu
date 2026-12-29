@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Camera, MapPin, Trash2, X } from 'lucide-react';
+import { Camera, MapPin, Move, Phone, Trash2, X } from 'lucide-react';
 import type { SpotItem, SpotPhoto } from '../../shared/types';
 
 interface Props {
@@ -8,10 +8,12 @@ interface Props {
   readOnly: boolean;
   lat: number;
   lng: number;
+  initialAddress?: string;
   spot?: SpotItem | null;
   onClose: () => void;
   onSave: (formData: FormData) => Promise<void>;
   onDelete?: (spotId: number) => Promise<void>;
+  onStartMove?: (spot: SpotItem) => void;
 }
 
 export function SpotDialog({
@@ -20,12 +22,16 @@ export function SpotDialog({
   readOnly,
   lat,
   lng,
+  initialAddress,
   spot,
   onClose,
   onSave,
   onDelete,
+  onStartMove,
 }: Props) {
   const [name, setName] = useState('');
+  const [address, setAddress] = useState('');
+  const [phone, setPhone] = useState('');
   const [comment, setComment] = useState('');
   const [existingPhotos, setExistingPhotos] = useState<SpotPhoto[]>([]);
   const [deletePhotoIds, setDeletePhotoIds] = useState<number[]>([]);
@@ -39,6 +45,8 @@ export function SpotDialog({
   useEffect(() => {
     if (!open) return;
     setName(spot?.name ?? '');
+    setAddress(mode === 'create' ? (initialAddress ?? '') : (spot?.address ?? ''));
+    setPhone(spot?.phone ?? '');
     setComment(spot?.comment ?? '');
     setExistingPhotos(spot?.photos ?? []);
     setDeletePhotoIds([]);
@@ -46,7 +54,7 @@ export function SpotDialog({
     setConfirmingDelete(false);
     setError(null);
     setZoomPhotoUrl(null);
-  }, [open, spot, mode]);
+  }, [open, spot, mode, initialAddress]);
 
   const newFilePreviews = useMemo(
     () => newFiles.map((file) => ({ file, url: URL.createObjectURL(file) })),
@@ -84,6 +92,8 @@ export function SpotDialog({
     try {
       const formData = new FormData();
       formData.append('name', trimmedName);
+      formData.append('address', address.trim());
+      formData.append('phone', phone.trim());
       formData.append('comment', comment.trim());
       if (mode === 'create') {
         formData.append('lat', String(lat));
@@ -156,8 +166,21 @@ export function SpotDialog({
                 </div>
               )}
 
-              <div className="text-xs text-slate-400">
-                緯度 {lat.toFixed(6)} / 経度 {lng.toFixed(6)}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs text-slate-400">
+                  緯度 {lat.toFixed(6)} / 経度 {lng.toFixed(6)}
+                </div>
+                {mode === 'edit' && !readOnly && spot && onStartMove && (
+                  <button
+                    type="button"
+                    onClick={() => onStartMove(spot)}
+                    disabled={submitting}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-xs font-bold text-blue-700 transition hover:bg-blue-100 disabled:opacity-50"
+                  >
+                    <Move className="h-3.5 w-3.5" />
+                    地図上で位置を微調整
+                  </button>
+                )}
               </div>
 
               <div>
@@ -171,6 +194,48 @@ export function SpotDialog({
                   readOnly={readOnly}
                   onChange={(e) => setName(e.target.value)}
                   placeholder="例: ヤッホーベーカリー、◯◯神社"
+                  className="h-11 w-full rounded-xl border border-slate-300 bg-white px-3.5 text-base text-slate-900 outline-none focus:border-orange-500 focus:ring-2 focus:ring-orange-500/20 read-only:bg-slate-50"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="spot-address" className="mb-1.5 block text-sm font-bold text-slate-700">
+                  住所
+                </label>
+                <input
+                  id="spot-address"
+                  type="text"
+                  value={address}
+                  readOnly={readOnly}
+                  onChange={(e) => setAddress(e.target.value)}
+                  placeholder="例: 千葉県柏市あけぼの1-2-3"
+                  className="h-11 w-full rounded-xl border border-slate-300 bg-white px-3.5 text-base text-slate-900 outline-none focus:border-orange-500 focus:ring-2 focus:ring-orange-500/20 read-only:bg-slate-50"
+                />
+              </div>
+
+              <div>
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <label htmlFor="spot-phone" className="block text-sm font-bold text-slate-700">
+                    電話番号
+                  </label>
+                  {phone.trim() && (
+                    <a
+                      href={`tel:${phone.trim().replace(/[^\d+*#]/g, '')}`}
+                      className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-bold text-emerald-700 hover:bg-emerald-100"
+                    >
+                      <Phone className="h-3.5 w-3.5" />
+                      電話をかける
+                    </a>
+                  )}
+                </div>
+                <input
+                  id="spot-phone"
+                  type="tel"
+                  inputMode="tel"
+                  value={phone}
+                  readOnly={readOnly}
+                  onChange={(e) => setPhone(e.target.value)}
+                  placeholder="例: 04-7100-0000"
                   className="h-11 w-full rounded-xl border border-slate-300 bg-white px-3.5 text-base text-slate-900 outline-none focus:border-orange-500 focus:ring-2 focus:ring-orange-500/20 read-only:bg-slate-50"
                 />
               </div>

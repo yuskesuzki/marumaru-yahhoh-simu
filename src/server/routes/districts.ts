@@ -9,6 +9,8 @@ import type {
   SpotPhoto,
 } from '../../shared/types.js';
 
+import { buildAttachmentHeader, buildExportFeatureCollection } from '../geojson.js';
+
 const VALID_STATUSES = new Set<DistrictStatus>(['unvisited', 'selected', 'completed']);
 
 export function createDistrictsRoute(db: DatabaseSync) {
@@ -66,7 +68,7 @@ export function createDistrictsRoute(db: DatabaseSync) {
 
     const spotRows = db
       .prepare(
-        `SELECT id, district_id, project_id, name, comment, lat, lng, created_at, updated_at
+        `SELECT id, district_id, project_id, name, address, phone, comment, lat, lng, created_at, updated_at
          FROM spots
          WHERE district_id = ?
          ORDER BY id ASC`
@@ -76,6 +78,8 @@ export function createDistrictsRoute(db: DatabaseSync) {
       district_id: number;
       project_id: number;
       name: string;
+      address: string;
+      phone: string;
       comment: string;
       lat: number;
       lng: number;
@@ -120,6 +124,8 @@ export function createDistrictsRoute(db: DatabaseSync) {
       districtId: s.district_id,
       projectId: s.project_id,
       name: s.name,
+      address: s.address ?? '',
+      phone: s.phone ?? '',
       comment: s.comment,
       lat: s.lat,
       lng: s.lng,
@@ -147,6 +153,140 @@ export function createDistrictsRoute(db: DatabaseSync) {
     };
 
     return c.json(detail);
+  });
+
+  // 街区データ一式の GeoJSON エクスポート
+  app.get('/:id/export/geojson', (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) {
+      return c.json({ error: '無効な街区IDです。' }, 400);
+    }
+
+    const row = db
+      .prepare(
+        `SELECT
+          d.id,
+          d.project_id,
+          p.name AS project_name,
+          p.prefecture,
+          p.municipality,
+          d.name,
+          d.full_name,
+          d.loa_uri,
+          d.status,
+          d.geojson,
+          d.center_lat,
+          d.center_lng,
+          d.updated_at
+         FROM districts d
+         INNER JOIN projects p ON p.id = d.project_id
+         WHERE d.id = ?`
+      )
+      .get(id) as
+      | {
+          id: number;
+          project_id: number;
+          project_name: string;
+          prefecture: string;
+          municipality: string;
+          name: string;
+          full_name: string;
+          loa_uri: string;
+          status: DistrictStatus;
+          geojson: string;
+          center_lat: number;
+          center_lng: number;
+          updated_at: string;
+        }
+      | undefined;
+
+    if (!row) {
+      return c.json({ error: '街区が見つかりません。' }, 404);
+    }
+
+    const spotRows = db
+      .prepare(
+        `SELECT id, district_id, project_id, name, address, phone, comment, lat, lng, created_at, updated_at
+         FROM spots
+         WHERE district_id = ?
+         ORDER BY id ASC`
+      )
+      .all(id) as unknown as Array<{
+      id: number;
+      district_id: number;
+      project_id: number;
+      name: string;
+      address: string;
+      phone: string;
+      comment: string;
+      lat: number;
+      lng: number;
+      created_at: string;
+      updated_at: string;
+    }>;
+
+    const photoRows = db
+      .prepare(
+        `SELECT sp.spot_id, sp.filename
+         FROM spot_photos sp
+         INNER JOIN spots s ON s.id = sp.spot_id
+         WHERE s.district_id = ?
+         ORDER BY sp.id ASC`
+      )
+      .all(id) as unknown as Array<{ spot_id: number; filename: string }>;
+
+    const photoFilesBySpot = new Map<number, string[]>();
+    for (const p of photoRows) {
+      const list = photoFilesBySpot.get(p.spot_id) ?? [];
+      list.push(p.filename);
+      photoFilesBySpot.set(p.spot_id, list);
+    }
+
+    const collection = buildExportFeatureCollection(
+      [
+        {
+          id: row.id,
+          projectId: row.project_id,
+          projectName: row.project_name,
+          prefecture: row.prefecture,
+          municipality: row.municipality,
+          name: row.name,
+          fullName: row.full_name,
+          status: row.status,
+          loaUri: row.loa_uri,
+          centerLat: row.center_lat,
+          centerLng: row.center_lng,
+          spotCount: spotRows.length,
+          geojson: JSON.parse(row.geojson) as GeoJsonGeometry,
+          updatedAt: row.updated_at,
+        },
+      ],
+      spotRows.map((s) => ({
+        id: s.id,
+        districtId: s.district_id,
+        districtName: row.name,
+        projectId: s.project_id,
+        projectName: row.project_name,
+        name: s.name,
+        address: s.address ?? '',
+        phone: s.phone ?? '',
+        comment: s.comment,
+        lat: s.lat,
+        lng: s.lng,
+        photoFilenames: photoFilesBySpot.get(s.id) ?? [],
+        createdAt: s.created_at,
+        updatedAt: s.updated_at,
+      }))
+    );
+
+    const json = JSON.stringify(collection, null, 2);
+    return c.body(json, 200, {
+      'Content-Type': 'application/geo+json; charset=utf-8',
+      'Content-Disposition': buildAttachmentHeader(
+        `district-${row.id}.geojson`,
+        `${row.full_name}.geojson`
+      ),
+    });
   });
 
   app.patch('/:id/status', async (c) => {

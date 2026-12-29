@@ -19,10 +19,14 @@ const EXT_BY_MIME: Record<string, string> = {
   'image/heif': '.heif',
 };
 
+function isValidLatLng(lat: number, lng: number): boolean {
+  return Number.isFinite(lat) && Number.isFinite(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180;
+}
+
 function getSpotWithPhotos(db: DatabaseSync, spotId: number): SpotItem | null {
   const row = db
     .prepare(
-      `SELECT id, district_id, project_id, name, comment, lat, lng, created_at, updated_at
+      `SELECT id, district_id, project_id, name, address, phone, comment, lat, lng, created_at, updated_at
        FROM spots WHERE id = ?`
     )
     .get(spotId) as
@@ -31,6 +35,8 @@ function getSpotWithPhotos(db: DatabaseSync, spotId: number): SpotItem | null {
         district_id: number;
         project_id: number;
         name: string;
+        address: string;
+        phone: string;
         comment: string;
         lat: number;
         lng: number;
@@ -70,6 +76,8 @@ function getSpotWithPhotos(db: DatabaseSync, spotId: number): SpotItem | null {
     districtId: row.district_id,
     projectId: row.project_id,
     name: row.name,
+    address: row.address ?? '',
+    phone: row.phone ?? '',
     comment: row.comment,
     lat: row.lat,
     lng: row.lng,
@@ -163,6 +171,8 @@ export function createDistrictSpotsRoute(db: DatabaseSync, uploadsDir: string) {
     }
 
     const name = String(formData.get('name') ?? '').trim();
+    const address = String(formData.get('address') ?? '').trim();
+    const phone = String(formData.get('phone') ?? '').trim();
     const comment = String(formData.get('comment') ?? '').trim();
     const lat = Number(formData.get('lat'));
     const lng = Number(formData.get('lng'));
@@ -170,7 +180,7 @@ export function createDistrictSpotsRoute(db: DatabaseSync, uploadsDir: string) {
     if (!name) {
       return c.json({ error: '訪問場所名を入力してください。' }, 400);
     }
-    if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+    if (!isValidLatLng(lat, lng)) {
       return c.json({ error: '有効な緯度・経度を指定してください。' }, 400);
     }
 
@@ -182,10 +192,10 @@ export function createDistrictSpotsRoute(db: DatabaseSync, uploadsDir: string) {
 
     const result = db
       .prepare(
-        `INSERT INTO spots (district_id, project_id, name, comment, lat, lng)
-         VALUES (?, ?, ?, ?, ?, ?)`
+        `INSERT INTO spots (district_id, project_id, name, address, phone, comment, lat, lng)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
       )
-      .run(districtId, district.project_id, name, comment, lat, lng);
+      .run(districtId, district.project_id, name, address, phone, comment, lat, lng);
 
     const spotId = Number(result.lastInsertRowid);
     await savePhotoFiles(db, uploadsDir, spotId, files);
@@ -236,9 +246,25 @@ export function createSpotsRoute(db: DatabaseSync, uploadsDir: string) {
     }
 
     const name = String(formData.get('name') ?? '').trim();
+    const address = String(formData.get('address') ?? '').trim();
+    const phone = String(formData.get('phone') ?? '').trim();
     const comment = String(formData.get('comment') ?? '').trim();
     if (!name) {
       return c.json({ error: '訪問場所名を入力してください。' }, 400);
+    }
+
+    const latRaw = formData.get('lat');
+    const lngRaw = formData.get('lng');
+    let nextLat: number | null = null;
+    let nextLng: number | null = null;
+    if (latRaw !== null && lngRaw !== null && String(latRaw).trim() !== '' && String(lngRaw).trim() !== '') {
+      const parsedLat = Number(latRaw);
+      const parsedLng = Number(lngRaw);
+      if (!isValidLatLng(parsedLat, parsedLng)) {
+        return c.json({ error: '有効な緯度・経度を指定してください。' }, 400);
+      }
+      nextLat = parsedLat;
+      nextLng = parsedLng;
     }
 
     const deletePhotoIdsRaw = formData.get('deletePhotoIds');
@@ -260,9 +286,15 @@ export function createSpotsRoute(db: DatabaseSync, uploadsDir: string) {
       return c.json({ error: fileError }, 400);
     }
 
-    db.prepare(
-      `UPDATE spots SET name = ?, comment = ?, updated_at = datetime('now') WHERE id = ?`
-    ).run(name, comment, spotId);
+    if (nextLat !== null && nextLng !== null) {
+      db.prepare(
+        `UPDATE spots SET name = ?, address = ?, phone = ?, comment = ?, lat = ?, lng = ?, updated_at = datetime('now') WHERE id = ?`
+      ).run(name, address, phone, comment, nextLat, nextLng, spotId);
+    } else {
+      db.prepare(
+        `UPDATE spots SET name = ?, address = ?, phone = ?, comment = ?, updated_at = datetime('now') WHERE id = ?`
+      ).run(name, address, phone, comment, spotId);
+    }
 
     const filesToRemove: string[] = [];
     if (deletePhotoIds.length > 0) {
@@ -283,6 +315,51 @@ export function createSpotsRoute(db: DatabaseSync, uploadsDir: string) {
     if (filesToRemove.length > 0) {
       await removePhotoFiles(uploadsDir, filesToRemove);
     }
+    db.prepare(`UPDATE projects SET updated_at = datetime('now') WHERE id = ?`).run(existing.project_id);
+
+    const spot = getSpotWithPhotos(db, spotId);
+    return c.json({ spot });
+  });
+
+  // 訪問地点の座標移動（位置微調整）
+  app.patch('/:id/location', async (c) => {
+    const spotId = Number(c.req.param('id'));
+    if (!Number.isInteger(spotId) || spotId <= 0) {
+      return c.json({ error: '無効な訪問地点IDです。' }, 400);
+    }
+
+    const existing = db
+      .prepare(
+        `SELECT s.id, s.project_id, d.status AS district_status
+         FROM spots s
+         INNER JOIN districts d ON d.id = s.district_id
+         WHERE s.id = ?`
+      )
+      .get(spotId) as
+      | { id: number; project_id: number; district_status: DistrictStatus }
+      | undefined;
+
+    if (!existing) {
+      return c.json({ error: '訪問地点が見つかりません。' }, 404);
+    }
+
+    if (existing.district_status === 'completed') {
+      return c.json(
+        { error: 'ロケ完了済みの街区ではピンの位置を変更できません。「ロケ再開」を押してから操作してください。' },
+        400
+      );
+    }
+
+    const body = (await c.req.json().catch(() => null)) as { lat?: unknown; lng?: unknown } | null;
+    const lat = Number(body?.lat);
+    const lng = Number(body?.lng);
+    if (!isValidLatLng(lat, lng)) {
+      return c.json({ error: '有効な緯度・経度を指定してください。' }, 400);
+    }
+
+    db.prepare(
+      `UPDATE spots SET lat = ?, lng = ?, updated_at = datetime('now') WHERE id = ?`
+    ).run(lat, lng, spotId);
     db.prepare(`UPDATE projects SET updated_at = datetime('now') WHERE id = ?`).run(existing.project_id);
 
     const spot = getSpotWithPhotos(db, spotId);

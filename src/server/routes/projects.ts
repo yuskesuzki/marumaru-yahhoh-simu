@@ -13,6 +13,7 @@ import type {
   ProjectSummary,
   SpotPin,
 } from '../../shared/types.js';
+import { buildAttachmentHeader, buildExportFeatureCollection } from '../geojson.js';
 import { loadProjectDistricts, type LoaFetcher } from '../loa.js';
 
 interface ProjectRow {
@@ -245,6 +246,135 @@ export function createProjectsRoute(opts: {
     };
 
     return c.json(detail);
+  });
+
+  // 市区町村プロジェクト一式の GeoJSON エクスポート
+  app.get('/:id/export/geojson', (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) {
+      return c.json({ error: '無効なプロジェクトIDです。' }, 400);
+    }
+
+    const project = db
+      .prepare('SELECT id, name, prefecture, municipality FROM projects WHERE id = ?')
+      .get(id) as
+      | { id: number; name: string; prefecture: string; municipality: string }
+      | undefined;
+
+    if (!project) {
+      return c.json({ error: 'プロジェクトが見つかりません。' }, 404);
+    }
+
+    const districtRows = db
+      .prepare(
+        `SELECT id, project_id, name, full_name, loa_uri, status, geojson, center_lat, center_lng, updated_at
+         FROM districts
+         WHERE project_id = ?
+         ORDER BY name COLLATE NOCASE ASC`
+      )
+      .all(id) as unknown as Array<{
+      id: number;
+      project_id: number;
+      name: string;
+      full_name: string;
+      loa_uri: string;
+      status: DistrictStatus;
+      geojson: string;
+      center_lat: number;
+      center_lng: number;
+      updated_at: string;
+    }>;
+
+    const spotRows = db
+      .prepare(
+        `SELECT id, district_id, project_id, name, address, phone, comment, lat, lng, created_at, updated_at
+         FROM spots
+         WHERE project_id = ?
+         ORDER BY id ASC`
+      )
+      .all(id) as unknown as Array<{
+      id: number;
+      district_id: number;
+      project_id: number;
+      name: string;
+      address: string;
+      phone: string;
+      comment: string;
+      lat: number;
+      lng: number;
+      created_at: string;
+      updated_at: string;
+    }>;
+
+    const photoRows = db
+      .prepare(
+        `SELECT sp.spot_id, sp.filename
+         FROM spot_photos sp
+         INNER JOIN spots s ON s.id = sp.spot_id
+         WHERE s.project_id = ?
+         ORDER BY sp.id ASC`
+      )
+      .all(id) as unknown as Array<{ spot_id: number; filename: string }>;
+
+    const photoFilesBySpot = new Map<number, string[]>();
+    for (const p of photoRows) {
+      const list = photoFilesBySpot.get(p.spot_id) ?? [];
+      list.push(p.filename);
+      photoFilesBySpot.set(p.spot_id, list);
+    }
+
+    const spotCountByDistrict = new Map<number, number>();
+    const districtNameById = new Map<number, string>();
+    for (const d of districtRows) {
+      districtNameById.set(d.id, d.name);
+    }
+    for (const s of spotRows) {
+      spotCountByDistrict.set(s.district_id, (spotCountByDistrict.get(s.district_id) ?? 0) + 1);
+    }
+
+    const collection = buildExportFeatureCollection(
+      districtRows.map((d) => ({
+        id: d.id,
+        projectId: d.project_id,
+        projectName: project.name,
+        prefecture: project.prefecture,
+        municipality: project.municipality,
+        name: d.name,
+        fullName: d.full_name,
+        status: d.status,
+        loaUri: d.loa_uri,
+        centerLat: d.center_lat,
+        centerLng: d.center_lng,
+        spotCount: spotCountByDistrict.get(d.id) ?? 0,
+        geojson: JSON.parse(d.geojson) as GeoJsonGeometry,
+        updatedAt: d.updated_at,
+      })),
+      spotRows.map((s) => ({
+        id: s.id,
+        districtId: s.district_id,
+        districtName: districtNameById.get(s.district_id) ?? '',
+        projectId: s.project_id,
+        projectName: project.name,
+        name: s.name,
+        address: s.address ?? '',
+        phone: s.phone ?? '',
+        comment: s.comment,
+        lat: s.lat,
+        lng: s.lng,
+        photoFilenames: photoFilesBySpot.get(s.id) ?? [],
+        createdAt: s.created_at,
+        updatedAt: s.updated_at,
+      }))
+    );
+
+    const json = JSON.stringify(collection, null, 2);
+    return c.body(json, 200, {
+      'Content-Type': 'application/geo+json; charset=utf-8',
+      'Content-Disposition': buildAttachmentHeader(
+        `project-${project.id}.geojson`,
+        `${project.name}.geojson`
+      ),
+    });
   });
 
   // 街区データ再取得
