@@ -14,7 +14,7 @@ import type {
 } from '../../shared/types.js';
 import { createApp } from '../app.js';
 import { createDatabase, type AppDatabase } from '../db.js';
-import { dissolveGeometry } from '../dissolve.js';
+import { dissolveGeometry, subtractContainedDistricts } from '../dissolve.js';
 import type { ExportFeatureCollection } from '../geojson.js';
 import { isSubAreaCandidate, type LoaFetcher } from '../loa.js';
 import { pointInGeometry, type ExternalReverseGeocoder } from '../reverse-geocode.js';
@@ -772,5 +772,73 @@ describe('◯◯ヤッホー API 統合テスト', () => {
       town: 'あけぼの',
       source: 'polygon',
     });
+  });
+
+  it('subtractContainedDistricts と街歩き地図表示時のみの内包街区くり抜き (#12)', async () => {
+    // 単体テスト: 内包街区のみくり抜かれ、隣接街区は対象外
+    const outer = {
+      type: 'Polygon' as const,
+      coordinates: [[[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]]],
+    };
+    const inner = {
+      type: 'Polygon' as const,
+      coordinates: [[[2, 2], [4, 2], [4, 4], [2, 4], [2, 2]]],
+    };
+    const adjacent = {
+      type: 'Polygon' as const,
+      coordinates: [[[10, 0], [15, 0], [15, 10], [10, 10], [10, 0]]],
+    };
+
+    const sub = subtractContainedDistricts(outer, [0, 0, 10, 10], [
+      { name: '内側街区', geojson: inner, bbox: [2, 2, 4, 4] },
+      { name: '隣接街区', geojson: adjacent, bbox: [10, 0, 15, 10] },
+    ]);
+    expect(sub.excludedNames).toEqual(['内側街区']);
+    expect(sub.geometry.type).toBe('Polygon');
+    expect((sub.geometry.coordinates as number[][][]).length).toBe(2); // 外周1 + 穴1
+
+    // API 統合テスト: 街歩き地図 (GET /api/districts/:id) のみくり抜かれ、DB/一覧/GeoJSONは元のまま
+    const createRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ loaUri: TEST_MUNICIPALITIES[0].loaUri }),
+    });
+    const project = ((await createRes.json()) as { project: ProjectSummary }).project;
+    const loaded = await waitForProjectReady(app, project.id);
+    const outerDist = loaded.districts.find((d) => d.name === 'あけぼの')!;
+    const innerDist = loaded.districts.find((d) => d.name === '旭町')!;
+
+    db.raw
+      .prepare('UPDATE districts SET geojson = ?, bbox = ?, subpolygons_loaded = 1 WHERE id = ?')
+      .run(JSON.stringify(outer), JSON.stringify([0, 0, 10, 10]), outerDist.id);
+    db.raw
+      .prepare('UPDATE districts SET geojson = ?, bbox = ?, subpolygons_loaded = 1 WHERE id = ?')
+      .run(JSON.stringify(inner), JSON.stringify([2, 2, 4, 4]), innerDist.id);
+
+    // 街歩き地図 API -> 穴リングあり + excludedDistrictNames
+    const detailRes = await app.request(`/api/districts/${outerDist.id}`);
+    expect(detailRes.status).toBe(200);
+    const detail = (await detailRes.json()) as DistrictDetail;
+    expect(detail.excludedDistrictNames).toEqual(['旭町']);
+    expect(detail.geojson.type).toBe('Polygon');
+    expect((detail.geojson.coordinates as number[][][]).length).toBe(2);
+
+    // 市区町村一覧 API -> 穴リングなし（元形状のまま）
+    const projRes = await app.request(`/api/projects/${project.id}`);
+    const projDetail = (await projRes.json()) as ProjectDetail;
+    const rawOuter = projDetail.districts.find((d) => d.id === outerDist.id)!;
+    expect((rawOuter.geojson.coordinates as number[][][]).length).toBe(1);
+
+    // GeoJSON エクスポート -> 穴リングなし（元形状のまま）
+    const exportRes = await app.request(`/api/districts/${outerDist.id}/export/geojson`);
+    const exportGeo = (await exportRes.json()) as ExportFeatureCollection;
+    const exportedOuter = exportGeo.features.find((f) => f.properties.featureType === 'district')!;
+    expect((exportedOuter.geometry.coordinates as number[][][]).length).toBe(1);
+
+    // DB も未変更
+    const dbRow = db.raw
+      .prepare('SELECT geojson FROM districts WHERE id = ?')
+      .get(outerDist.id) as { geojson: string };
+    expect((JSON.parse(dbRow.geojson).coordinates as number[][][]).length).toBe(1);
   });
 });

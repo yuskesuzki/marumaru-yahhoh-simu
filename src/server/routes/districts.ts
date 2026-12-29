@@ -9,6 +9,7 @@ import type {
   SpotPhoto,
 } from '../../shared/types.js';
 
+import { subtractContainedDistricts } from '../dissolve.js';
 import { buildAttachmentHeader, buildExportFeatureCollection } from '../geojson.js';
 import { ensureDistrictSubpolygons, type LoaFetcher } from '../loa.js';
 
@@ -137,6 +138,33 @@ export function createDistrictsRoute(db: DatabaseSync, loaFetcher?: LoaFetcher) 
 
     const subpolygons = await ensureDistrictSubpolygons(db, row.id, loaFetcher);
 
+    // 街歩き地図の表示時のみ、内包する別街区ポリゴンをくり抜いて返す（DB・GeoJSON・PDFは変更しない）
+    const rawGeometry = JSON.parse(row.geojson) as GeoJsonGeometry;
+    const rawBBox = JSON.parse(row.bbox) as BBox;
+    const otherRows = db
+      .prepare(
+        `SELECT name, geojson, bbox
+         FROM districts
+         WHERE project_id = ? AND id != ?
+         ORDER BY name COLLATE NOCASE ASC`
+      )
+      .all(row.project_id, row.id) as unknown as Array<{
+      name: string;
+      geojson: string;
+      bbox: string;
+    }>;
+
+    const { geometry: displayGeometry, excludedNames: excludedDistrictNames } =
+      subtractContainedDistricts(
+        rawGeometry,
+        rawBBox,
+        otherRows.map((other) => ({
+          name: other.name,
+          geojson: JSON.parse(other.geojson) as GeoJsonGeometry,
+          bbox: JSON.parse(other.bbox) as BBox,
+        }))
+      );
+
     const detail: DistrictDetail = {
       id: row.id,
       projectId: row.project_id,
@@ -147,12 +175,13 @@ export function createDistrictsRoute(db: DatabaseSync, loaFetcher?: LoaFetcher) 
       fullName: row.full_name,
       loaUri: row.loa_uri,
       status: row.status,
-      geojson: JSON.parse(row.geojson) as GeoJsonGeometry,
+      geojson: displayGeometry,
       centerLat: row.center_lat,
       centerLng: row.center_lng,
-      bbox: JSON.parse(row.bbox) as BBox,
+      bbox: rawBBox,
       spots,
       subpolygons,
+      excludedDistrictNames,
       updatedAt: row.updated_at,
     };
 

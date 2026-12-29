@@ -824,6 +824,9 @@ export function WalkMapPage() {
               <p className="truncate text-[11px] font-medium text-slate-500">
                 {district.projectName}
                 {district.subpolygons.length > 0 ? ` ・ ${district.subpolygons.length}区分` : ''}
+                {district.excludedDistrictNames.length > 0
+                  ? ` ・ ${district.excludedDistrictNames.join('・')}をくり抜き表示`
+                  : ''}
                 {` ・ 訪問地点 ${district.spots.length} 件`}
               </p>
             </div>

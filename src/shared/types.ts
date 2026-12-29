@@ -122,6 +122,7 @@ export interface DistrictDetail {
   bbox: BBox;
   spots: SpotItem[];
   subpolygons: DistrictSubpolygon[];
+  excludedDistrictNames: string[];
   updatedAt: string;
 }
 
