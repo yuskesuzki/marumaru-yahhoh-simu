@@ -1,0 +1,309 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type {
+  DistrictDetail,
+  GeoJsonFeature,
+  MunicipalityMaster,
+  ProjectDetail,
+  ProjectSummary,
+  SpotItem,
+} from '../../shared/types.js';
+import { createApp } from '../app.js';
+import { createDatabase, type AppDatabase } from '../db.js';
+import type { LoaFetcher } from '../loa.js';
+
+const TEST_MUNICIPALITIES: MunicipalityMaster[] = [
+  {
+    prefecture: '千葉県',
+    municipality: '柏市',
+    fullName: '千葉県柏市',
+    loaUri: 'https://uedayou.net/loa/千葉県柏市',
+  },
+  {
+    prefecture: '千葉県',
+    municipality: '千葉市中央区',
+    fullName: '千葉県千葉市中央区',
+    loaUri: 'https://uedayou.net/loa/千葉県千葉市中央区',
+  },
+  {
+    prefecture: '東京都',
+    municipality: '新宿区',
+    fullName: '東京都新宿区',
+    loaUri: 'https://uedayou.net/loa/東京都新宿区',
+  },
+];
+
+function makeSquareFeature(
+  uri: string,
+  town: string,
+  fullName: string,
+  baseLng: number,
+  baseLat: number
+): GeoJsonFeature {
+  return {
+    type: 'Feature',
+    geometry: {
+      type: 'Polygon',
+      coordinates: [
+        [
+          [baseLng, baseLat],
+          [baseLng + 0.01, baseLat],
+          [baseLng + 0.01, baseLat + 0.01],
+          [baseLng, baseLat + 0.01],
+          [baseLng, baseLat],
+        ],
+      ],
+    },
+    properties: {
+      uri,
+      town,
+      notation: fullName,
+    },
+  };
+}
+
+const mockLoaFetcher: LoaFetcher = {
+  async fetchTownUris(municipalityUri: string): Promise<string[]> {
+    if (municipalityUri.endsWith('柏市')) {
+      return [
+        'https://uedayou.net/loa/千葉県柏市あけぼの',
+        'https://uedayou.net/loa/千葉県柏市旭町',
+      ];
+    }
+    if (municipalityUri.endsWith('新宿区')) {
+      return ['https://uedayou.net/loa/東京都新宿区歌舞伎町'];
+    }
+    return ['https://uedayou.net/loa/千葉県千葉市中央区旭町'];
+  },
+  async fetchDistrictGeoJson(townUri: string): Promise<GeoJsonFeature | null> {
+    if (townUri.endsWith('あけぼの')) {
+      return makeSquareFeature(townUri, 'あけぼの', '千葉県柏市あけぼの', 139.96, 35.86);
+    }
+    if (townUri.endsWith('旭町') && townUri.includes('柏市')) {
+      return makeSquareFeature(townUri, '旭町', '千葉県柏市旭町', 139.95, 35.85);
+    }
+    if (townUri.endsWith('歌舞伎町')) {
+      return makeSquareFeature(townUri, '歌舞伎町', '東京都新宿区歌舞伎町', 139.70, 35.69);
+    }
+    return makeSquareFeature(townUri, '旭町', '千葉県千葉市中央区旭町', 140.13, 35.60);
+  },
+};
+
+async function waitForProjectReady(
+  app: ReturnType<typeof createApp>,
+  projectId: number
+): Promise<ProjectDetail> {
+  for (let i = 0; i < 40; i++) {
+    const res = await app.request(`/api/projects/${projectId}`);
+    expect(res.status).toBe(200);
+    const detail = (await res.json()) as ProjectDetail;
+    if (detail.loadStatus === 'ready') return detail;
+    if (detail.loadStatus === 'error') {
+      throw new Error(`Project failed to load: ${detail.loadError}`);
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error('Timed out waiting for project districts to load');
+}
+
+describe('◯◯ヤッホー API 統合テスト', () => {
+  let db: AppDatabase;
+  let uploadsDir: string;
+  let app: ReturnType<typeof createApp>;
+
+  beforeEach(async () => {
+    uploadsDir = await fs.mkdtemp(path.join(os.tmpdir(), 'yahhoh-test-'));
+    db = createDatabase(':memory:');
+    app = createApp({
+      db: db.raw,
+      municipalities: TEST_MUNICIPALITIES,
+      uploadsDir,
+      loaFetcher: mockLoaFetcher,
+    });
+  });
+
+  afterEach(async () => {
+    db.close();
+    await fs.rm(uploadsDir, { recursive: true, force: true });
+  });
+
+  it('市区町村オートコンプリート検索（都道府県・市区町村・政令市の区）', async () => {
+    const res1 = await app.request('/api/municipalities?q=柏');
+    expect(res1.status).toBe(200);
+    const data1 = (await res1.json()) as { items: MunicipalityMaster[] };
+    expect(data1.items).toHaveLength(1);
+    expect(data1.items[0].fullName).toBe('千葉県柏市');
+
+    const res2 = await app.request('/api/municipalities?q=千葉市 中央区');
+    expect(res2.status).toBe(200);
+    const data2 = (await res2.json()) as { items: MunicipalityMaster[] };
+    expect(data2.items).toHaveLength(1);
+    expect(data2.items[0].fullName).toBe('千葉県千葉市中央区');
+  });
+
+  it('プロジェクト作成・重複防止・先頭追加順・削除', async () => {
+    // 1件目: 柏市
+    const create1 = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ loaUri: TEST_MUNICIPALITIES[0].loaUri }),
+    });
+    expect(create1.status).toBe(201);
+    const p1 = ((await create1.json()) as { project: ProjectSummary }).project;
+    await waitForProjectReady(app, p1.id);
+
+    // 重複作成は 409
+    const dup = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ loaUri: TEST_MUNICIPALITIES[0].loaUri }),
+    });
+    expect(dup.status).toBe(409);
+    const dupBody = (await dup.json()) as { existingProjectId: number };
+    expect(dupBody.existingProjectId).toBe(p1.id);
+
+    // 2件目: 新宿区（一覧の先頭に来る）
+    const create2 = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ loaUri: TEST_MUNICIPALITIES[2].loaUri }),
+    });
+    expect(create2.status).toBe(201);
+    const p2 = ((await create2.json()) as { project: ProjectSummary }).project;
+    await waitForProjectReady(app, p2.id);
+
+    const listRes = await app.request('/api/projects');
+    const listBody = (await listRes.json()) as { items: ProjectSummary[] };
+    expect(listBody.items.map((p) => p.id)).toEqual([p2.id, p1.id]);
+
+    // 削除
+    const delRes = await app.request(`/api/projects/${p2.id}`, { method: 'DELETE' });
+    expect(delRes.status).toBe(200);
+    const listRes2 = await app.request('/api/projects');
+    const listBody2 = (await listRes2.json()) as { items: ProjectSummary[] };
+    expect(listBody2.items.map((p) => p.id)).toEqual([p1.id]);
+  });
+
+  it('街区ステータス遷移・訪問地点CRUD（複数写真）・ロケ完了ロック・リセット動作', async () => {
+    const createRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ loaUri: TEST_MUNICIPALITIES[0].loaUri }),
+    });
+    const project = ((await createRes.json()) as { project: ProjectSummary }).project;
+    const loaded = await waitForProjectReady(app, project.id);
+    expect(loaded.districts).toHaveLength(2);
+
+    const district = loaded.districts[0];
+    expect(district.status).toBe('unvisited');
+
+    // unvisited -> selected
+    const st1 = await app.request(`/api/districts/${district.id}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'selected' }),
+    });
+    expect(st1.status).toBe(200);
+
+    // 訪問地点を複数写真付きで登録
+    const fdCreate = new FormData();
+    fdCreate.append('name', 'ヤッホーカフェ');
+    fdCreate.append('comment', 'コーヒーが美味しい');
+    fdCreate.append('lat', '35.862');
+    fdCreate.append('lng', '139.963');
+    fdCreate.append('photos', new File([Buffer.from('fake-png-1')], 'a.png', { type: 'image/png' }));
+    fdCreate.append('photos', new File([Buffer.from('fake-png-2')], 'b.png', { type: 'image/png' }));
+
+    const spotCreateRes = await app.request(`/api/districts/${district.id}/spots`, {
+      method: 'POST',
+      body: fdCreate,
+    });
+    expect(spotCreateRes.status).toBe(201);
+    const createdSpot = ((await spotCreateRes.json()) as { spot: SpotItem }).spot;
+    expect(createdSpot.name).toBe('ヤッホーカフェ');
+    expect(createdSpot.photos).toHaveLength(2);
+
+    // アップロードされた画像ファイルが取得できる
+    const photoUrl = createdSpot.photos[0].url;
+    const imgRes = await app.request(photoUrl);
+    expect(imgRes.status).toBe(200);
+
+    // 訪問地点の更新＋写真1枚削除＋1枚追加
+    const fdUpdate = new FormData();
+    fdUpdate.append('name', 'ヤッホーカフェ本店');
+    fdUpdate.append('comment', '更新コメント');
+    fdUpdate.append('deletePhotoIds', JSON.stringify([createdSpot.photos[0].id]));
+    fdUpdate.append('photos', new File([Buffer.from('fake-jpg-3')], 'c.jpg', { type: 'image/jpeg' }));
+
+    const spotUpdateRes = await app.request(`/api/spots/${createdSpot.id}`, {
+      method: 'PUT',
+      body: fdUpdate,
+    });
+    expect(spotUpdateRes.status).toBe(200);
+    const updatedSpot = ((await spotUpdateRes.json()) as { spot: SpotItem }).spot;
+    expect(updatedSpot.name).toBe('ヤッホーカフェ本店');
+    expect(updatedSpot.photos).toHaveLength(2);
+    expect(updatedSpot.photos.some((p) => p.id === createdSpot.photos[0].id)).toBe(false);
+
+    // ロケ完了にする -> 訪問地点の新規登録・編集・削除が 400 でブロックされる
+    const st2 = await app.request(`/api/districts/${district.id}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'completed' }),
+    });
+    expect(st2.status).toBe(200);
+
+    const fdBlocked = new FormData();
+    fdBlocked.append('name', '登録不可の店');
+    fdBlocked.append('lat', '35.861');
+    fdBlocked.append('lng', '139.961');
+    const blockedRes = await app.request(`/api/districts/${district.id}/spots`, {
+      method: 'POST',
+      body: fdBlocked,
+    });
+    expect(blockedRes.status).toBe(400);
+
+    const blockedDel = await app.request(`/api/spots/${createdSpot.id}`, { method: 'DELETE' });
+    expect(blockedDel.status).toBe(400);
+
+    // ロケ地リセット (deleteSpots: false) -> 街区は灰色になるが訪問地点は残る
+    const resetKeep = await app.request(`/api/projects/${project.id}/reset`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deleteSpots: false }),
+    });
+    expect(resetKeep.status).toBe(200);
+    const afterKeep = (await (await app.request(`/api/districts/${district.id}`)).json()) as DistrictDetail;
+    expect(afterKeep.status).toBe('unvisited');
+    expect(afterKeep.spots).toHaveLength(1);
+
+    // ロケ再開後に新規登録できることを確認
+    const spot2Fd = new FormData();
+    spot2Fd.append('name', '再開後の店');
+    spot2Fd.append('lat', '35.864');
+    spot2Fd.append('lng', '139.964');
+    const spot2Res = await app.request(`/api/districts/${district.id}/spots`, {
+      method: 'POST',
+      body: spot2Fd,
+    });
+    expect(spot2Res.status).toBe(201);
+
+    // ロケ地リセット (deleteSpots: true) -> 訪問地点と写真ファイルも削除される
+    const photoFilesBefore = await fs.readdir(uploadsDir);
+    expect(photoFilesBefore.length).toBeGreaterThan(0);
+
+    const resetDel = await app.request(`/api/projects/${project.id}/reset`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deleteSpots: true }),
+    });
+    expect(resetDel.status).toBe(200);
+    const afterDel = (await (await app.request(`/api/districts/${district.id}`)).json()) as DistrictDetail;
+    expect(afterDel.spots).toHaveLength(0);
+
+    const photoFilesAfter = await fs.readdir(uploadsDir);
+    expect(photoFilesAfter).toHaveLength(0);
+  });
+});

@@ -1,0 +1,82 @@
+# ◯◯ヤッホー！ロケ地アプリ (`marumaru-yahhoh-simu`)
+
+ローカル番組「ナイツ塙の東葛ヤッホー」のロケ地決定システムをモチーフにした、全国の市区町村で街区ロケ地の決定と街歩き記録ができるWebアプリケーションです。
+
+仕様の詳細は [doc/SPECIFICATION.md](doc/SPECIFICATION.md) を参照してください。
+
+## 主な機能
+
+- **市区町村プロジェクト一覧・作成モード**
+  - 全国の都道府県・市区町村（政令指定都市は「区」単位）をオートコンプリートで検索・選択してプロジェクトを作成
+  - 作成済みプロジェクトの進捗（完了／決定中／未ロケ街区数、訪問地点数）を一覧表示・削除
+- **街区表示モード**
+  - 住所LODから取得した町名ポリゴンを、ズーム・パン・ピンチ操作対応の白地図風SVGマップで表示
+  - 街区の状態に応じて色分け（未ロケ: 灰 / 決定済: 赤 / ロケ完了: 緑）＋街区名ラベル・訪問地点ピン表示
+  - 検索・状態フィルタ付きの街区一覧ドロワー、ロケ地リセット（訪問地点の保持／削除を選択可能）
+- **ロケ地決定モード**
+  - 未ロケ街区を束にしたトランプの山から、「シャッフル開始」→カードタップ→3Dフリップで次のロケ地をランダム決定
+  - 確定した街区は地図上で赤色に表示（複数街区の連続決定に対応）
+- **街歩き地図モード**
+  - MapLibre GL JS を使用し、背景地図（OpenStreetMap / 地理院地図: 標準・淡色・写真）を街区ポリゴンを保持したまま切り替え
+  - 現在位置表示（`flyTo` 移動）および街区全体へ戻るボタン
+  - 地図タップで訪問地点（場所名・コメント・複数写真）を登録、ピンタップで編集・確認付き削除
+  - 「ロケ完了」で新規登録・編集・削除をロック、「ロケ再開」で再編集可能
+
+## 技術スタック
+
+- **フロントエンド**: React 19, TypeScript, Vite, Tailwind CSS, React Router, MapLibre GL JS, Lucide React
+- **バックエンド**: TypeScript, Hono (`@hono/node-server`), Node.js ビルトイン SQLite (`node:sqlite`)
+- **テスト**: Vitest
+
+## セットアップ・起動方法
+
+### 前提環境
+
+- Node.js v22 以降（`node:sqlite` が利用可能な環境。開発時は Node.js v26 で動作確認済み）
+
+### インストール
+
+```bash
+npm install
+```
+
+### 開発サーバー起動
+
+APIサーバー（`http://localhost:3001`）と Vite 開発サーバー（`http://localhost:5173`）を同時に起動します。
+
+```bash
+npm run dev
+```
+
+### 本番ビルド・起動
+
+```bash
+npm run build
+npm start
+```
+
+単一ポート（`http://localhost:3000`）でAPIとビルド済みフロントエンドを配信します。
+
+### テスト・型チェック
+
+```bash
+npm run typecheck
+npm test
+```
+
+### 全国市区町村マスターデータの再生成
+
+住所LODから `data/municipalities.json` を再取得したい場合は以下を実行します（リポジトリに生成済みファイルを含めています）。
+
+```bash
+npm run fetch:municipalities
+```
+
+> **補足**: スマートフォン等の実機から LAN IP 経由でアクセスした場合、ブラウザ仕様により現在位置取得（Geolocation API）には HTTPS または `localhost` が必要です。
+
+## 利用データ・出典
+
+- **街区・市区町村ポリゴンデータ**: [住所LOD (Linked Open Addresses Japan)](https://uedayou.net/loa/)
+- **背景地図タイル**:
+  - [OpenStreetMap](https://www.openstreetmap.org/) (`© OpenStreetMap contributors`)
+  - [国土地理院タイル](https://maps.gsi.go.jp/development/ichiran.html) (`© 国土地理院`)

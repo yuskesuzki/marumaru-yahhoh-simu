@@ -1,0 +1,339 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import { Hono } from 'hono';
+import type { DistrictStatus, SpotItem, SpotPhoto } from '../../shared/types.js';
+import { removePhotoFiles } from './projects.js';
+
+const MAX_PHOTO_BYTES = 10 * 1024 * 1024; // 10MB
+const MAX_PHOTOS_PER_REQUEST = 10;
+
+const EXT_BY_MIME: Record<string, string> = {
+  'image/jpeg': '.jpg',
+  'image/jpg': '.jpg',
+  'image/png': '.png',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+  'image/heic': '.heic',
+  'image/heif': '.heif',
+};
+
+function getSpotWithPhotos(db: DatabaseSync, spotId: number): SpotItem | null {
+  const row = db
+    .prepare(
+      `SELECT id, district_id, project_id, name, comment, lat, lng, created_at, updated_at
+       FROM spots WHERE id = ?`
+    )
+    .get(spotId) as
+    | {
+        id: number;
+        district_id: number;
+        project_id: number;
+        name: string;
+        comment: string;
+        lat: number;
+        lng: number;
+        created_at: string;
+        updated_at: string;
+      }
+    | undefined;
+
+  if (!row) return null;
+
+  const photoRows = db
+    .prepare(
+      `SELECT id, spot_id, filename, original_name, mime_type, created_at
+       FROM spot_photos WHERE spot_id = ? ORDER BY id ASC`
+    )
+    .all(spotId) as unknown as Array<{
+    id: number;
+    spot_id: number;
+    filename: string;
+    original_name: string;
+    mime_type: string;
+    created_at: string;
+  }>;
+
+  const photos: SpotPhoto[] = photoRows.map((p) => ({
+    id: p.id,
+    spotId: p.spot_id,
+    filename: p.filename,
+    url: `/uploads/${encodeURIComponent(p.filename)}`,
+    originalName: p.original_name,
+    mimeType: p.mime_type,
+    createdAt: p.created_at,
+  }));
+
+  return {
+    id: row.id,
+    districtId: row.district_id,
+    projectId: row.project_id,
+    name: row.name,
+    comment: row.comment,
+    lat: row.lat,
+    lng: row.lng,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    photos,
+  };
+}
+
+function extractPhotoFiles(formData: FormData): File[] {
+  const files: File[] = [];
+  for (const key of ['photos', 'photo']) {
+    for (const value of formData.getAll(key)) {
+      if (value instanceof File && value.size > 0) {
+        files.push(value);
+      }
+    }
+  }
+  return files;
+}
+
+function validateImageFiles(files: File[]): string | null {
+  if (files.length > MAX_PHOTOS_PER_REQUEST) {
+    return `写真は一度に${MAX_PHOTOS_PER_REQUEST}枚までアップロードできます。`;
+  }
+  for (const file of files) {
+    if (!file.type || !file.type.startsWith('image/')) {
+      return `画像ファイルのみアップロードできます (${file.name})。`;
+    }
+    if (file.size > MAX_PHOTO_BYTES) {
+      return `画像サイズは10MB以下にしてください (${file.name})。`;
+    }
+  }
+  return null;
+}
+
+async function savePhotoFiles(
+  db: DatabaseSync,
+  uploadsDir: string,
+  spotId: number,
+  files: File[]
+): Promise<void> {
+  if (files.length === 0) return;
+  await fs.mkdir(uploadsDir, { recursive: true });
+
+  const insertPhoto = db.prepare(
+    `INSERT INTO spot_photos (spot_id, filename, original_name, mime_type)
+     VALUES (?, ?, ?, ?)`
+  );
+
+  for (const file of files) {
+    const ext =
+      EXT_BY_MIME[file.type.toLowerCase()] ??
+      (path.extname(file.name).toLowerCase().match(/^\.[a-z0-9]{1,5}$/)?.[0] ?? '.jpg');
+    const filename = `${crypto.randomUUID()}${ext}`;
+    const targetPath = path.join(uploadsDir, filename);
+    const buffer = Buffer.from(await file.arrayBuffer());
+    await fs.writeFile(targetPath, buffer);
+    insertPhoto.run(spotId, filename, file.name || filename, file.type);
+  }
+}
+
+export function createDistrictSpotsRoute(db: DatabaseSync, uploadsDir: string) {
+  const app = new Hono();
+
+  // 訪問地点の新規登録
+  app.post('/:id/spots', async (c) => {
+    const districtId = Number(c.req.param('id'));
+    if (!Number.isInteger(districtId) || districtId <= 0) {
+      return c.json({ error: '無効な街区IDです。' }, 400);
+    }
+
+    const district = db
+      .prepare('SELECT id, project_id, status FROM districts WHERE id = ?')
+      .get(districtId) as { id: number; project_id: number; status: DistrictStatus } | undefined;
+
+    if (!district) {
+      return c.json({ error: '街区が見つかりません。' }, 404);
+    }
+
+    if (district.status === 'completed') {
+      return c.json(
+        { error: 'ロケ完了済みの街区では訪問地点を登録できません。「ロケ再開」を押してから操作してください。' },
+        400
+      );
+    }
+
+    const formData = await c.req.formData().catch(() => null);
+    if (!formData) {
+      return c.json({ error: 'フォームデータの解析に失敗しました。' }, 400);
+    }
+
+    const name = String(formData.get('name') ?? '').trim();
+    const comment = String(formData.get('comment') ?? '').trim();
+    const lat = Number(formData.get('lat'));
+    const lng = Number(formData.get('lng'));
+
+    if (!name) {
+      return c.json({ error: '訪問場所名を入力してください。' }, 400);
+    }
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+      return c.json({ error: '有効な緯度・経度を指定してください。' }, 400);
+    }
+
+    const files = extractPhotoFiles(formData);
+    const fileError = validateImageFiles(files);
+    if (fileError) {
+      return c.json({ error: fileError }, 400);
+    }
+
+    const result = db
+      .prepare(
+        `INSERT INTO spots (district_id, project_id, name, comment, lat, lng)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(districtId, district.project_id, name, comment, lat, lng);
+
+    const spotId = Number(result.lastInsertRowid);
+    await savePhotoFiles(db, uploadsDir, spotId, files);
+    db.prepare(`UPDATE projects SET updated_at = datetime('now') WHERE id = ?`).run(district.project_id);
+
+    const spot = getSpotWithPhotos(db, spotId);
+    return c.json({ spot }, 201);
+  });
+
+  return app;
+}
+
+export function createSpotsRoute(db: DatabaseSync, uploadsDir: string) {
+  const app = new Hono();
+
+  // 訪問地点の更新
+  app.put('/:id', async (c) => {
+    const spotId = Number(c.req.param('id'));
+    if (!Number.isInteger(spotId) || spotId <= 0) {
+      return c.json({ error: '無効な訪問地点IDです。' }, 400);
+    }
+
+    const existing = db
+      .prepare(
+        `SELECT s.id, s.district_id, s.project_id, d.status AS district_status
+         FROM spots s
+         INNER JOIN districts d ON d.id = s.district_id
+         WHERE s.id = ?`
+      )
+      .get(spotId) as
+      | { id: number; district_id: number; project_id: number; district_status: DistrictStatus }
+      | undefined;
+
+    if (!existing) {
+      return c.json({ error: '訪問地点が見つかりません。' }, 404);
+    }
+
+    if (existing.district_status === 'completed') {
+      return c.json(
+        { error: 'ロケ完了済みの街区では訪問地点を編集できません。「ロケ再開」を押してから操作してください。' },
+        400
+      );
+    }
+
+    const formData = await c.req.formData().catch(() => null);
+    if (!formData) {
+      return c.json({ error: 'フォームデータの解析に失敗しました。' }, 400);
+    }
+
+    const name = String(formData.get('name') ?? '').trim();
+    const comment = String(formData.get('comment') ?? '').trim();
+    if (!name) {
+      return c.json({ error: '訪問場所名を入力してください。' }, 400);
+    }
+
+    const deletePhotoIdsRaw = formData.get('deletePhotoIds');
+    let deletePhotoIds: number[] = [];
+    if (typeof deletePhotoIdsRaw === 'string' && deletePhotoIdsRaw.trim()) {
+      try {
+        const parsed = JSON.parse(deletePhotoIdsRaw);
+        if (Array.isArray(parsed)) {
+          deletePhotoIds = parsed.map(Number).filter((n) => Number.isInteger(n) && n > 0);
+        }
+      } catch {
+        return c.json({ error: 'deletePhotoIds の形式が不正です。' }, 400);
+      }
+    }
+
+    const files = extractPhotoFiles(formData);
+    const fileError = validateImageFiles(files);
+    if (fileError) {
+      return c.json({ error: fileError }, 400);
+    }
+
+    db.prepare(
+      `UPDATE spots SET name = ?, comment = ?, updated_at = datetime('now') WHERE id = ?`
+    ).run(name, comment, spotId);
+
+    const filesToRemove: string[] = [];
+    if (deletePhotoIds.length > 0) {
+      const findPhoto = db.prepare(
+        'SELECT id, filename FROM spot_photos WHERE id = ? AND spot_id = ?'
+      );
+      const delPhoto = db.prepare('DELETE FROM spot_photos WHERE id = ? AND spot_id = ?');
+      for (const photoId of deletePhotoIds) {
+        const row = findPhoto.get(photoId, spotId) as { id: number; filename: string } | undefined;
+        if (row) {
+          filesToRemove.push(row.filename);
+          delPhoto.run(photoId, spotId);
+        }
+      }
+    }
+
+    await savePhotoFiles(db, uploadsDir, spotId, files);
+    if (filesToRemove.length > 0) {
+      await removePhotoFiles(uploadsDir, filesToRemove);
+    }
+    db.prepare(`UPDATE projects SET updated_at = datetime('now') WHERE id = ?`).run(existing.project_id);
+
+    const spot = getSpotWithPhotos(db, spotId);
+    return c.json({ spot });
+  });
+
+  // 訪問地点の削除
+  app.delete('/:id', async (c) => {
+    const spotId = Number(c.req.param('id'));
+    if (!Number.isInteger(spotId) || spotId <= 0) {
+      return c.json({ error: '無効な訪問地点IDです。' }, 400);
+    }
+
+    const existing = db
+      .prepare(
+        `SELECT s.id, s.project_id, d.status AS district_status
+         FROM spots s
+         INNER JOIN districts d ON d.id = s.district_id
+         WHERE s.id = ?`
+      )
+      .get(spotId) as
+      | { id: number; project_id: number; district_status: DistrictStatus }
+      | undefined;
+
+    if (!existing) {
+      return c.json({ error: '訪問地点が見つかりません。' }, 404);
+    }
+
+    if (existing.district_status === 'completed') {
+      return c.json(
+        { error: 'ロケ完了済みの街区では訪問地点を削除できません。「ロケ再開」を押してから操作してください。' },
+        400
+      );
+    }
+
+    const photos = db
+      .prepare('SELECT filename FROM spot_photos WHERE spot_id = ?')
+      .all(spotId) as unknown as Array<{ filename: string }>;
+
+    db.prepare('DELETE FROM spots WHERE id = ?').run(spotId);
+    db.prepare(`UPDATE projects SET updated_at = datetime('now') WHERE id = ?`).run(existing.project_id);
+
+    if (photos.length > 0) {
+      await removePhotoFiles(
+        uploadsDir,
+        photos.map((p) => p.filename)
+      );
+    }
+
+    return c.json({ deleted: true, id: spotId });
+  });
+
+  return app;
+}

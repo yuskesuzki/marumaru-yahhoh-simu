@@ -1,0 +1,429 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useNavigate, useParams } from 'react-router-dom';
+import {
+  AlertCircle,
+  ArrowLeft,
+  List,
+  Loader2,
+  MapPin,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import type { DistrictStatus, DistrictSummary, ProjectDetail } from '../../shared/types';
+import { api } from '../api/client';
+import { DistrictSvgMap } from '../components/DistrictSvgMap';
+import { LocationLotteryDialog } from '../components/LocationLotteryDialog';
+import { ResetConfirmDialog } from '../components/ResetConfirmDialog';
+import { useToast } from '../components/Toast';
+
+type FilterStatus = 'all' | DistrictStatus;
+
+export function DistrictMapPage() {
+  const { projectId } = useParams<{ projectId: string }>();
+  const navigate = useNavigate();
+  const { showToast } = useToast();
+
+  const numericId = Number(projectId);
+  const [project, setProject] = useState<ProjectDetail | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [lotteryOpen, setLotteryOpen] = useState(false);
+  const [resetOpen, setResetOpen] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerSearch, setDrawerSearch] = useState('');
+  const [drawerFilter, setDrawerFilter] = useState<FilterStatus>('all');
+  const [reloading, setReloading] = useState(false);
+  const [lastSelectedId, setLastSelectedId] = useState<number | null>(null);
+
+  const fetchProject = useCallback(async (silent = false) => {
+    if (!Number.isInteger(numericId) || numericId <= 0) {
+      setError('無効なプロジェクトIDです。');
+      setLoading(false);
+      return;
+    }
+    try {
+      const data = await api.getProject(numericId);
+      setProject(data);
+      setError(null);
+    } catch (err) {
+      if (!silent) {
+        setError(err instanceof Error ? err.message : 'プロジェクトの取得に失敗しました。');
+      }
+    } finally {
+      if (!silent) setLoading(false);
+    }
+  }, [numericId]);
+
+  useEffect(() => {
+    void fetchProject();
+  }, [fetchProject]);
+
+  // 街区ロード中は 1.5 秒間隔でポーリング
+  useEffect(() => {
+    if (project?.loadStatus !== 'loading') return;
+    const timer = window.setInterval(() => {
+      void fetchProject(true);
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [project?.loadStatus, fetchProject]);
+
+  const handleDistrictClick = (district: DistrictSummary) => {
+    navigate(`/projects/${numericId}/districts/${district.id}`);
+  };
+
+  const handleConfirmLottery = async (district: DistrictSummary) => {
+    try {
+      await api.updateDistrictStatus(district.id, 'selected');
+      setLastSelectedId(district.id);
+      setLotteryOpen(false);
+      showToast(`「${district.name}」をロケ地に決定しました！`, 'success');
+      await fetchProject(true);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '更新に失敗しました', 'error');
+    }
+  };
+
+  const handleReset = async (deleteSpots: boolean) => {
+    if (!project) return;
+    try {
+      const res = await api.resetProject(project.id, deleteSpots);
+      setResetOpen(false);
+      setLastSelectedId(null);
+      if (deleteSpots) {
+        showToast(
+          `${res.resetDistricts}街区を未ロケに戻し、${res.deletedSpots}件の訪問地点を削除しました`,
+          'success'
+        );
+      } else {
+        showToast(`${res.resetDistricts}街区を未ロケ（灰色）に戻しました`, 'success');
+      }
+      await fetchProject(true);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'リセットに失敗しました', 'error');
+    }
+  };
+
+  const handleReload = async () => {
+    if (!project || reloading) return;
+    setReloading(true);
+    try {
+      await api.reloadProject(project.id);
+      showToast('街区データの再取得を開始しました', 'info');
+      await fetchProject(true);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '再取得に失敗しました', 'error');
+    } finally {
+      setReloading(false);
+    }
+  };
+
+  const filteredDistricts = useMemo(() => {
+    if (!project) return [];
+    const q = drawerSearch.trim().toLowerCase();
+    return project.districts.filter((d) => {
+      if (drawerFilter !== 'all' && d.status !== drawerFilter) return false;
+      if (q && !d.name.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [project, drawerSearch, drawerFilter]);
+
+  if (loading) {
+    return (
+      <div className="flex h-full items-center justify-center bg-slate-50 text-sm text-slate-600">
+        <Loader2 className="mr-2 h-5 w-5 animate-spin text-orange-500" />
+        地図データを読み込んでいます...
+      </div>
+    );
+  }
+
+  if (error || !project) {
+    return (
+      <div className="flex h-full flex-col items-center justify-center gap-4 bg-slate-50 p-6 text-center">
+        <AlertCircle className="h-10 w-10 text-red-500" />
+        <p className="text-sm font-bold text-slate-800">{error ?? 'プロジェクトが見つかりません。'}</p>
+        <button
+          type="button"
+          onClick={() => navigate('/')}
+          className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-orange-500 px-4 text-sm font-bold text-white"
+        >
+          <ArrowLeft className="h-4 w-4" />
+          一覧へ戻る
+        </button>
+      </div>
+    );
+  }
+
+  const loadPct =
+    project.loadTotal > 0 ? Math.round((project.loadDone / project.loadTotal) * 100) : 0;
+
+  return (
+    <div className="flex h-full flex-col bg-slate-50">
+      {/* ヘッダー */}
+      <header className="z-20 shrink-0 border-b border-slate-200 bg-white shadow-sm">
+        <div className="flex items-center justify-between gap-2 px-3 py-2.5 sm:px-5">
+          <div className="flex min-w-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => navigate('/')}
+              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"
+              aria-label="プロジェクト一覧に戻る"
+            >
+              <ArrowLeft className="h-4 w-4" />
+            </button>
+            <div className="min-w-0">
+              <h1 className="truncate text-base font-black text-slate-900 sm:text-lg">
+                {project.name}
+              </h1>
+              <div className="flex items-center gap-2.5 text-[11px] font-semibold text-slate-500">
+                <span className="flex items-center gap-1">
+                  <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                  完了 {project.completedDistricts}
+                </span>
+                <span className="flex items-center gap-1">
+                  <span className="h-2 w-2 rounded-full bg-red-500" />
+                  決定 {project.selectedDistricts}
+                </span>
+                <span className="flex items-center gap-1">
+                  <span className="h-2 w-2 rounded-full bg-slate-300" />
+                  未ロケ {project.unvisitedDistricts}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {/* 街区一覧ドロワー切替 */}
+          <button
+            type="button"
+            onClick={() => setDrawerOpen(true)}
+            disabled={project.loadStatus !== 'ready'}
+            className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-bold text-slate-700 shadow-sm hover:bg-slate-50 disabled:opacity-40 sm:text-sm"
+          >
+            <List className="h-4 w-4" />
+            <span className="hidden sm:inline">街区一覧</span>
+          </button>
+        </div>
+
+        {/* 操作バー */}
+        {project.loadStatus === 'ready' && (
+          <div className="flex items-center justify-between gap-2 border-t border-slate-100 bg-slate-50/80 px-3 py-2 sm:px-5">
+            <div className="flex flex-1 items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setLotteryOpen(true)}
+                className="inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-orange-500 to-red-500 px-4 text-sm font-extrabold text-white shadow-sm transition hover:brightness-105 active:scale-[0.98] sm:flex-none"
+              >
+                <Sparkles className="h-4 w-4" />
+                ロケ地決定
+              </button>
+              <button
+                type="button"
+                onClick={() => setResetOpen(true)}
+                className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 text-xs font-bold text-slate-700 transition hover:bg-slate-100 sm:text-sm"
+              >
+                <RotateCcw className="h-4 w-4" />
+                ロケ地リセット
+              </button>
+            </div>
+
+            {/* 凡例（PC向け） */}
+            <div className="hidden items-center gap-3 text-xs font-semibold text-slate-600 md:flex">
+              <span className="flex items-center gap-1">
+                <span className="h-3 w-3 rounded border border-slate-300 bg-slate-300" />
+                未ロケ
+              </span>
+              <span className="flex items-center gap-1">
+                <span className="h-3 w-3 rounded bg-red-500" />
+                決定済
+              </span>
+              <span className="flex items-center gap-1">
+                <span className="h-3 w-3 rounded bg-emerald-500" />
+                ロケ完了
+              </span>
+              <span className="flex items-center gap-1">
+                <MapPin className="h-3.5 w-3.5 text-orange-500" />
+                訪問地点
+              </span>
+            </div>
+          </div>
+        )}
+      </header>
+
+      {/* メインエリア */}
+      <main className="relative flex-1 overflow-hidden">
+        {project.loadStatus === 'loading' && (
+          <div className="flex h-full flex-col items-center justify-center gap-4 bg-white p-6 text-center">
+            <Loader2 className="h-10 w-10 animate-spin text-orange-500" />
+            <div>
+              <p className="text-base font-bold text-slate-900">
+                住所LODから街区ポリゴンを取得しています...
+              </p>
+              <p className="mt-1 text-sm text-slate-500">
+                {project.loadTotal > 0
+                  ? `${project.loadDone} / ${project.loadTotal} 街区 (${loadPct}%)`
+                  : '街区一覧を読み込み中...'}
+              </p>
+            </div>
+            <div className="h-3 w-full max-w-sm overflow-hidden rounded-full bg-orange-100">
+              <div
+                className="h-full rounded-full bg-orange-500 transition-all duration-300"
+                style={{ width: `${project.loadTotal > 0 ? Math.max(5, loadPct) : 12}%` }}
+              />
+            </div>
+            <p className="max-w-sm text-xs text-slate-400">
+              初回取得のみ少し時間がかかります。一度取得した街区はSQLiteにキャッシュされます。
+            </p>
+          </div>
+        )}
+
+        {project.loadStatus === 'error' && (
+          <div className="flex h-full flex-col items-center justify-center gap-4 bg-white p-6 text-center">
+            <AlertCircle className="h-10 w-10 text-red-500" />
+            <div>
+              <p className="text-base font-bold text-slate-900">街区データの取得に失敗しました</p>
+              <p className="mt-1 text-sm text-slate-600">{project.loadError}</p>
+            </div>
+            <button
+              type="button"
+              onClick={handleReload}
+              disabled={reloading}
+              className="inline-flex h-11 items-center gap-2 rounded-xl bg-orange-500 px-5 text-sm font-bold text-white shadow-sm hover:bg-orange-600 disabled:opacity-60"
+            >
+              <RefreshCw className={`h-4 w-4 ${reloading ? 'animate-spin' : ''}`} />
+              再取得する
+            </button>
+          </div>
+        )}
+
+        {project.loadStatus === 'ready' && (
+          <DistrictSvgMap
+            districts={project.districts}
+            onDistrictClick={handleDistrictClick}
+            highlightedDistrictId={lastSelectedId}
+          />
+        )}
+      </main>
+
+      {/* 街区一覧ドロワー（小さい街区もスマホで確実にタップ可能） */}
+      {drawerOpen && (
+        <div className="fixed inset-0 z-40 flex justify-end bg-slate-900/40 backdrop-blur-[1px]">
+          <button
+            type="button"
+            className="flex-1 cursor-default"
+            onClick={() => setDrawerOpen(false)}
+            aria-label="閉じる"
+          />
+          <aside className="flex h-full w-full max-w-sm flex-col bg-white shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3.5">
+              <h2 className="text-base font-bold text-slate-900">
+                街区一覧（{filteredDistricts.length} / {project.districts.length}）
+              </h2>
+              <button
+                type="button"
+                onClick={() => setDrawerOpen(false)}
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+                aria-label="閉じる"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="space-y-2.5 border-b border-slate-100 p-3">
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="text"
+                  value={drawerSearch}
+                  onChange={(e) => setDrawerSearch(e.target.value)}
+                  placeholder="街区名で絞り込み"
+                  className="h-10 w-full rounded-xl border border-slate-200 bg-slate-50 pl-9 pr-3 text-sm outline-none focus:border-orange-500 focus:bg-white"
+                />
+              </div>
+              <div className="flex gap-1.5">
+                {(
+                  [
+                    ['all', 'すべて'],
+                    ['unvisited', '未ロケ'],
+                    ['selected', '決定済'],
+                    ['completed', '完了'],
+                  ] as const
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setDrawerFilter(key)}
+                    className={`flex-1 rounded-lg py-1.5 text-xs font-bold transition ${
+                      drawerFilter === key
+                        ? 'bg-orange-500 text-white'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <ul className="flex-1 divide-y divide-slate-100 overflow-y-auto">
+              {filteredDistricts.length === 0 ? (
+                <li className="px-4 py-8 text-center text-sm text-slate-400">
+                  該当する街区がありません
+                </li>
+              ) : (
+                filteredDistricts.map((d) => {
+                  const badge =
+                    d.status === 'completed'
+                      ? { label: '完了', cls: 'bg-emerald-100 text-emerald-800' }
+                      : d.status === 'selected'
+                        ? { label: '決定済', cls: 'bg-red-100 text-red-800' }
+                        : { label: '未ロケ', cls: 'bg-slate-100 text-slate-600' };
+                  return (
+                    <li key={d.id}>
+                      <button
+                        type="button"
+                        onClick={() => handleDistrictClick(d)}
+                        className="flex w-full items-center justify-between gap-2 px-4 py-3 text-left transition hover:bg-orange-50"
+                      >
+                        <div className="min-w-0">
+                          <p className="truncate text-sm font-bold text-slate-900">{d.name}</p>
+                          {d.spotCount > 0 && (
+                            <p className="mt-0.5 flex items-center gap-1 text-xs font-medium text-orange-600">
+                              <MapPin className="h-3 w-3" />
+                              訪問地点 {d.spotCount} 件
+                            </p>
+                          )}
+                        </div>
+                        <span className={`shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-bold ${badge.cls}`}>
+                          {badge.label}
+                        </span>
+                      </button>
+                    </li>
+                  );
+                })
+              )}
+            </ul>
+          </aside>
+        </div>
+      )}
+
+      {/* ロケ地決定ダイアログ */}
+      <LocationLotteryDialog
+        open={lotteryOpen}
+        districts={project.districts}
+        onClose={() => setLotteryOpen(false)}
+        onConfirm={handleConfirmLottery}
+      />
+
+      {/* ロケ地リセット確認ダイアログ */}
+      <ResetConfirmDialog
+        open={resetOpen}
+        projectName={project.name}
+        spotCount={project.spotCount}
+        onClose={() => setResetOpen(false)}
+        onConfirm={handleReset}
+      />
+    </div>
+  );
+}

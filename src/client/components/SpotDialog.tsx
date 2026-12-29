@@ -1,0 +1,366 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Camera, MapPin, Trash2, X } from 'lucide-react';
+import type { SpotItem, SpotPhoto } from '../../shared/types';
+
+interface Props {
+  open: boolean;
+  mode: 'create' | 'edit';
+  readOnly: boolean;
+  lat: number;
+  lng: number;
+  spot?: SpotItem | null;
+  onClose: () => void;
+  onSave: (formData: FormData) => Promise<void>;
+  onDelete?: (spotId: number) => Promise<void>;
+}
+
+export function SpotDialog({
+  open,
+  mode,
+  readOnly,
+  lat,
+  lng,
+  spot,
+  onClose,
+  onSave,
+  onDelete,
+}: Props) {
+  const [name, setName] = useState('');
+  const [comment, setComment] = useState('');
+  const [existingPhotos, setExistingPhotos] = useState<SpotPhoto[]>([]);
+  const [deletePhotoIds, setDeletePhotoIds] = useState<number[]>([]);
+  const [newFiles, setNewFiles] = useState<File[]>([]);
+  const [submitting, setSubmitting] = useState(false);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [zoomPhotoUrl, setZoomPhotoUrl] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setName(spot?.name ?? '');
+    setComment(spot?.comment ?? '');
+    setExistingPhotos(spot?.photos ?? []);
+    setDeletePhotoIds([]);
+    setNewFiles([]);
+    setConfirmingDelete(false);
+    setError(null);
+    setZoomPhotoUrl(null);
+  }, [open, spot, mode]);
+
+  const newFilePreviews = useMemo(
+    () => newFiles.map((file) => ({ file, url: URL.createObjectURL(file) })),
+    [newFiles]
+  );
+
+  useEffect(() => {
+    return () => {
+      newFilePreviews.forEach((p) => URL.revokeObjectURL(p.url));
+    };
+  }, [newFilePreviews]);
+
+  if (!open) return null;
+
+  const visibleExistingPhotos = existingPhotos.filter((p) => !deletePhotoIds.includes(p.id));
+
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const selected = Array.from(e.target.files ?? []);
+    if (selected.length === 0) return;
+    setNewFiles((prev) => [...prev, ...selected].slice(0, 10));
+    e.target.value = '';
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (readOnly || submitting) return;
+    const trimmedName = name.trim();
+    if (!trimmedName) {
+      setError('訪問場所名を入力してください。');
+      return;
+    }
+
+    setError(null);
+    setSubmitting(true);
+    try {
+      const formData = new FormData();
+      formData.append('name', trimmedName);
+      formData.append('comment', comment.trim());
+      if (mode === 'create') {
+        formData.append('lat', String(lat));
+        formData.append('lng', String(lng));
+      } else if (deletePhotoIds.length > 0) {
+        formData.append('deletePhotoIds', JSON.stringify(deletePhotoIds));
+      }
+      for (const file of newFiles) {
+        formData.append('photos', file);
+      }
+      await onSave(formData);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '保存に失敗しました。');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!spot || !onDelete || readOnly || submitting) return;
+    setError(null);
+    setSubmitting(true);
+    try {
+      await onDelete(spot.id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '削除に失敗しました。');
+      setConfirmingDelete(false);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <>
+      <div
+        className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/55 backdrop-blur-sm sm:items-center sm:p-4"
+        role="dialog"
+        aria-modal="true"
+      >
+        <div className="flex max-h-[92vh] w-full max-w-lg flex-col overflow-hidden rounded-t-2xl bg-white shadow-2xl sm:rounded-2xl">
+          {/* ヘッダー */}
+          <div className="flex items-center justify-between border-b border-slate-100 px-5 py-3.5">
+            <div className="flex items-center gap-2">
+              <MapPin className="h-5 w-5 text-orange-500" />
+              <h2 className="text-base font-bold text-slate-900">
+                {mode === 'create'
+                  ? '訪問地点を記録'
+                  : readOnly
+                    ? '訪問地点の詳細（ロケ完了・閲覧専用）'
+                    : '訪問地点を編集'}
+              </h2>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={submitting}
+              className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+              aria-label="閉じる"
+            >
+              <X className="h-5 w-5" />
+            </button>
+          </div>
+
+          {/* フォーム本体 */}
+          <form onSubmit={handleSubmit} className="flex flex-1 flex-col overflow-hidden">
+            <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
+              {error && (
+                <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm font-medium text-red-700">
+                  {error}
+                </div>
+              )}
+
+              <div className="text-xs text-slate-400">
+                緯度 {lat.toFixed(6)} / 経度 {lng.toFixed(6)}
+              </div>
+
+              <div>
+                <label htmlFor="spot-name" className="mb-1.5 block text-sm font-bold text-slate-700">
+                  訪問場所名 <span className="text-red-500">*</span>
+                </label>
+                <input
+                  id="spot-name"
+                  type="text"
+                  value={name}
+                  readOnly={readOnly}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="例: ヤッホーベーカリー、◯◯神社"
+                  className="h-11 w-full rounded-xl border border-slate-300 bg-white px-3.5 text-base text-slate-900 outline-none focus:border-orange-500 focus:ring-2 focus:ring-orange-500/20 read-only:bg-slate-50"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="spot-comment" className="mb-1.5 block text-sm font-bold text-slate-700">
+                  コメント
+                </label>
+                <textarea
+                  id="spot-comment"
+                  rows={3}
+                  value={comment}
+                  readOnly={readOnly}
+                  onChange={(e) => setComment(e.target.value)}
+                  placeholder="お店の特徴やロケの思い出メモなど"
+                  className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-base text-slate-900 outline-none focus:border-orange-500 focus:ring-2 focus:ring-orange-500/20 read-only:bg-slate-50"
+                />
+              </div>
+
+              {/* 写真 */}
+              <div>
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="text-sm font-bold text-slate-700">写真（任意・複数枚可）</span>
+                  {!readOnly && (
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-orange-200 bg-orange-50 px-3 py-1.5 text-xs font-bold text-orange-700 hover:bg-orange-100"
+                    >
+                      <Camera className="h-4 w-4" />
+                      写真を追加
+                    </button>
+                  )}
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="image/*"
+                    multiple
+                    onChange={handleFileChange}
+                    className="hidden"
+                  />
+                </div>
+
+                {visibleExistingPhotos.length === 0 && newFilePreviews.length === 0 ? (
+                  <p className="rounded-xl border border-dashed border-slate-200 bg-slate-50 px-4 py-4 text-center text-xs text-slate-400">
+                    写真はまだ登録されていません
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-3 gap-2">
+                    {visibleExistingPhotos.map((photo) => (
+                      <div
+                        key={`existing-${photo.id}`}
+                        className="group relative aspect-square overflow-hidden rounded-xl border border-slate-200 bg-slate-100"
+                      >
+                        <img
+                          src={photo.url}
+                          alt={photo.originalName}
+                          onClick={() => setZoomPhotoUrl(photo.url)}
+                          className="h-full w-full cursor-zoom-in object-cover"
+                        />
+                        {!readOnly && (
+                          <button
+                            type="button"
+                            onClick={() => setDeletePhotoIds((prev) => [...prev, photo.id])}
+                            className="absolute right-1 top-1 rounded-full bg-slate-900/70 p-1 text-white hover:bg-red-600"
+                            aria-label="写真を削除"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                    {newFilePreviews.map((preview, idx) => (
+                      <div
+                        key={`new-${idx}-${preview.file.name}`}
+                        className="relative aspect-square overflow-hidden rounded-xl border-2 border-orange-300 bg-orange-50"
+                      >
+                        <img
+                          src={preview.url}
+                          alt={preview.file.name}
+                          onClick={() => setZoomPhotoUrl(preview.url)}
+                          className="h-full w-full cursor-zoom-in object-cover"
+                        />
+                        <span className="absolute bottom-1 left-1 rounded bg-orange-500/90 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                          新規
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setNewFiles((prev) => prev.filter((_, fileIdx) => fileIdx !== idx))
+                          }
+                          className="absolute right-1 top-1 rounded-full bg-slate-900/70 p-1 text-white hover:bg-red-600"
+                          aria-label="追加を取り消し"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* 削除確認ブロック */}
+              {mode === 'edit' && !readOnly && confirmingDelete && (
+                <div className="rounded-xl border border-red-200 bg-red-50 p-3.5">
+                  <p className="text-sm font-bold text-red-900">この訪問地点を削除しますか？</p>
+                  <p className="mt-0.5 text-xs text-red-700">登録済みの写真もあわせて削除されます。</p>
+                  <div className="mt-3 flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setConfirmingDelete(false)}
+                      disabled={submitting}
+                      className="h-9 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700"
+                    >
+                      やめる
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleDelete}
+                      disabled={submitting}
+                      className="h-9 rounded-lg bg-red-600 px-3 text-xs font-bold text-white hover:bg-red-700 disabled:opacity-60"
+                    >
+                      {submitting ? '削除中...' : '削除する（OK）'}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* フッター */}
+            <div className="flex items-center justify-between gap-2 border-t border-slate-100 bg-slate-50 px-5 py-3.5">
+              <div>
+                {mode === 'edit' && !readOnly && !confirmingDelete && onDelete && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmingDelete(true)}
+                    disabled={submitting}
+                    className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-red-200 bg-white px-3.5 text-sm font-bold text-red-600 hover:bg-red-50 disabled:opacity-50"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                    削除
+                  </button>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  disabled={submitting}
+                  className="h-10 rounded-xl border border-slate-300 bg-white px-4 text-sm font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  {readOnly ? '閉じる' : 'キャンセル'}
+                </button>
+                {!readOnly && (
+                  <button
+                    type="submit"
+                    disabled={submitting}
+                    className="h-10 rounded-xl bg-orange-500 px-5 text-sm font-extrabold text-white shadow-sm hover:bg-orange-600 disabled:opacity-60"
+                  >
+                    {submitting ? '保存中...' : mode === 'create' ? '登録する' : '更新する'}
+                  </button>
+                )}
+              </div>
+            </div>
+          </form>
+        </div>
+      </div>
+
+      {/* 写真拡大モーダル */}
+      {zoomPhotoUrl && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/85 p-4"
+          onClick={() => setZoomPhotoUrl(null)}
+        >
+          <button
+            type="button"
+            onClick={() => setZoomPhotoUrl(null)}
+            className="absolute right-4 top-4 rounded-full bg-white/20 p-2 text-white hover:bg-white/30"
+            aria-label="閉じる"
+          >
+            <X className="h-6 w-6" />
+          </button>
+          <img
+            src={zoomPhotoUrl}
+            alt="拡大表示"
+            className="max-h-[90vh] max-w-full rounded-lg object-contain shadow-2xl"
+          />
+        </div>
+      )}
+    </>
+  );
+}

@@ -1,0 +1,182 @@
+import type { DatabaseSync } from 'node:sqlite';
+import { Hono } from 'hono';
+import type {
+  BBox,
+  DistrictDetail,
+  DistrictStatus,
+  GeoJsonGeometry,
+  SpotItem,
+  SpotPhoto,
+} from '../../shared/types.js';
+
+const VALID_STATUSES = new Set<DistrictStatus>(['unvisited', 'selected', 'completed']);
+
+export function createDistrictsRoute(db: DatabaseSync) {
+  const app = new Hono();
+
+  app.get('/:id', (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) {
+      return c.json({ error: '無効な街区IDです。' }, 400);
+    }
+
+    const row = db
+      .prepare(
+        `SELECT
+          d.id,
+          d.project_id,
+          p.name AS project_name,
+          p.prefecture,
+          p.municipality,
+          d.name,
+          d.full_name,
+          d.loa_uri,
+          d.status,
+          d.geojson,
+          d.center_lat,
+          d.center_lng,
+          d.bbox,
+          d.updated_at
+         FROM districts d
+         INNER JOIN projects p ON p.id = d.project_id
+         WHERE d.id = ?`
+      )
+      .get(id) as
+      | {
+          id: number;
+          project_id: number;
+          project_name: string;
+          prefecture: string;
+          municipality: string;
+          name: string;
+          full_name: string;
+          loa_uri: string;
+          status: DistrictStatus;
+          geojson: string;
+          center_lat: number;
+          center_lng: number;
+          bbox: string;
+          updated_at: string;
+        }
+      | undefined;
+
+    if (!row) {
+      return c.json({ error: '街区が見つかりません。' }, 404);
+    }
+
+    const spotRows = db
+      .prepare(
+        `SELECT id, district_id, project_id, name, comment, lat, lng, created_at, updated_at
+         FROM spots
+         WHERE district_id = ?
+         ORDER BY id ASC`
+      )
+      .all(id) as unknown as Array<{
+      id: number;
+      district_id: number;
+      project_id: number;
+      name: string;
+      comment: string;
+      lat: number;
+      lng: number;
+      created_at: string;
+      updated_at: string;
+    }>;
+
+    const photoRows = db
+      .prepare(
+        `SELECT sp.id, sp.spot_id, sp.filename, sp.original_name, sp.mime_type, sp.created_at
+         FROM spot_photos sp
+         INNER JOIN spots s ON s.id = sp.spot_id
+         WHERE s.district_id = ?
+         ORDER BY sp.id ASC`
+      )
+      .all(id) as unknown as Array<{
+      id: number;
+      spot_id: number;
+      filename: string;
+      original_name: string;
+      mime_type: string;
+      created_at: string;
+    }>;
+
+    const photosBySpot = new Map<number, SpotPhoto[]>();
+    for (const p of photoRows) {
+      const list = photosBySpot.get(p.spot_id) ?? [];
+      list.push({
+        id: p.id,
+        spotId: p.spot_id,
+        filename: p.filename,
+        url: `/uploads/${encodeURIComponent(p.filename)}`,
+        originalName: p.original_name,
+        mimeType: p.mime_type,
+        createdAt: p.created_at,
+      });
+      photosBySpot.set(p.spot_id, list);
+    }
+
+    const spots: SpotItem[] = spotRows.map((s) => ({
+      id: s.id,
+      districtId: s.district_id,
+      projectId: s.project_id,
+      name: s.name,
+      comment: s.comment,
+      lat: s.lat,
+      lng: s.lng,
+      createdAt: s.created_at,
+      updatedAt: s.updated_at,
+      photos: photosBySpot.get(s.id) ?? [],
+    }));
+
+    const detail: DistrictDetail = {
+      id: row.id,
+      projectId: row.project_id,
+      projectName: row.project_name,
+      prefecture: row.prefecture,
+      municipality: row.municipality,
+      name: row.name,
+      fullName: row.full_name,
+      loaUri: row.loa_uri,
+      status: row.status,
+      geojson: JSON.parse(row.geojson) as GeoJsonGeometry,
+      centerLat: row.center_lat,
+      centerLng: row.center_lng,
+      bbox: JSON.parse(row.bbox) as BBox,
+      spots,
+      updatedAt: row.updated_at,
+    };
+
+    return c.json(detail);
+  });
+
+  app.patch('/:id/status', async (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) {
+      return c.json({ error: '無効な街区IDです。' }, 400);
+    }
+
+    const body = (await c.req.json().catch(() => null)) as { status?: string } | null;
+    const status = body?.status as DistrictStatus | undefined;
+
+    if (!status || !VALID_STATUSES.has(status)) {
+      return c.json({ error: '無効なステータスです。' }, 400);
+    }
+
+    const existing = db
+      .prepare('SELECT id, project_id FROM districts WHERE id = ?')
+      .get(id) as { id: number; project_id: number } | undefined;
+
+    if (!existing) {
+      return c.json({ error: '街区が見つかりません。' }, 404);
+    }
+
+    db.prepare(
+      `UPDATE districts SET status = ?, updated_at = datetime('now') WHERE id = ?`
+    ).run(status, id);
+    db.prepare(`UPDATE projects SET updated_at = datetime('now') WHERE id = ?`).run(existing.project_id);
+
+    return c.json({ id, status });
+  });
+
+  return app;
+}

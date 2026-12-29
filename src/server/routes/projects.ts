@@ -1,0 +1,366 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import { Hono } from 'hono';
+import type {
+  BBox,
+  DistrictStatus,
+  DistrictSummary,
+  GeoJsonGeometry,
+  MunicipalityMaster,
+  ProjectDetail,
+  ProjectLoadStatus,
+  ProjectSummary,
+  SpotPin,
+} from '../../shared/types.js';
+import { loadProjectDistricts, type LoaFetcher } from '../loa.js';
+
+interface ProjectRow {
+  id: number;
+  name: string;
+  prefecture: string;
+  municipality: string;
+  loa_uri: string;
+  load_status: ProjectLoadStatus;
+  load_total: number;
+  load_done: number;
+  load_error: string | null;
+  created_at: string;
+  updated_at: string;
+  total_districts: number;
+  completed_districts: number;
+  selected_districts: number;
+  spot_count: number;
+}
+
+function mapProjectSummary(row: ProjectRow): ProjectSummary {
+  const totalDistricts = Number(row.total_districts ?? 0);
+  const completedDistricts = Number(row.completed_districts ?? 0);
+  const selectedDistricts = Number(row.selected_districts ?? 0);
+  return {
+    id: row.id,
+    name: row.name,
+    prefecture: row.prefecture,
+    municipality: row.municipality,
+    loaUri: row.loa_uri,
+    loadStatus: row.load_status,
+    loadTotal: row.load_total,
+    loadDone: row.load_done,
+    loadError: row.load_error,
+    totalDistricts,
+    completedDistricts,
+    selectedDistricts,
+    unvisitedDistricts: Math.max(0, totalDistricts - completedDistricts - selectedDistricts),
+    spotCount: Number(row.spot_count ?? 0),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+const PROJECT_SUMMARY_SQL = `
+  SELECT
+    p.id,
+    p.name,
+    p.prefecture,
+    p.municipality,
+    p.loa_uri,
+    p.load_status,
+    p.load_total,
+    p.load_done,
+    p.load_error,
+    p.created_at,
+    p.updated_at,
+    COALESCE((SELECT COUNT(*) FROM districts d WHERE d.project_id = p.id), 0) AS total_districts,
+    COALESCE((SELECT COUNT(*) FROM districts d WHERE d.project_id = p.id AND d.status = 'completed'), 0) AS completed_districts,
+    COALESCE((SELECT COUNT(*) FROM districts d WHERE d.project_id = p.id AND d.status = 'selected'), 0) AS selected_districts,
+    COALESCE((SELECT COUNT(*) FROM spots s WHERE s.project_id = p.id), 0) AS spot_count
+  FROM projects p
+`;
+
+export async function removePhotoFiles(uploadsDir: string, filenames: string[]): Promise<void> {
+  await Promise.all(
+    filenames.map(async (filename) => {
+      const safe = path.basename(filename);
+      if (!safe) return;
+      try {
+        await fs.unlink(path.join(uploadsDir, safe));
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+          console.warn(`[uploads] ファイル削除失敗: ${safe}`, err);
+        }
+      }
+    })
+  );
+}
+
+export function createProjectsRoute(opts: {
+  db: DatabaseSync;
+  municipalities: MunicipalityMaster[];
+  uploadsDir: string;
+  loaFetcher?: LoaFetcher;
+}) {
+  const { db, municipalities, uploadsDir, loaFetcher } = opts;
+  const muniByUri = new Map(municipalities.map((m) => [m.loaUri, m]));
+  const app = new Hono();
+
+  // 一覧取得（新規作成が先頭）
+  app.get('/', (c) => {
+    const rows = db.prepare(`${PROJECT_SUMMARY_SQL} ORDER BY p.id DESC`).all() as unknown as ProjectRow[];
+    return c.json({ items: rows.map(mapProjectSummary) });
+  });
+
+  // プロジェクト作成
+  app.post('/', async (c) => {
+    const body = (await c.req.json().catch(() => null)) as { loaUri?: string } | null;
+    const loaUri = typeof body?.loaUri === 'string' ? body.loaUri.trim() : '';
+
+    if (!loaUri) {
+      return c.json({ error: '市区町村を選択してください。' }, 400);
+    }
+
+    const muni = muniByUri.get(loaUri);
+    if (!muni) {
+      return c.json({ error: '指定された市区町村が見つかりません。候補一覧から選択してください。' }, 400);
+    }
+
+    const existing = db
+      .prepare('SELECT id FROM projects WHERE loa_uri = ?')
+      .get(muni.loaUri) as { id: number } | undefined;
+
+    if (existing) {
+      return c.json(
+        {
+          error: `「${muni.fullName}」のプロジェクトは既に作成されています。`,
+          existingProjectId: existing.id,
+        },
+        409
+      );
+    }
+
+    const result = db
+      .prepare(
+        `INSERT INTO projects (name, prefecture, municipality, loa_uri, load_status, load_total, load_done)
+         VALUES (?, ?, ?, ?, 'loading', 0, 0)`
+      )
+      .run(muni.fullName, muni.prefecture, muni.municipality, muni.loaUri);
+
+    const projectId = Number(result.lastInsertRowid);
+
+    // バックグラウンドで住所LODから街区ポリゴンを取得開始
+    void loadProjectDistricts(db, projectId, muni.loaUri, muni.fullName, loaFetcher);
+
+    const row = db
+      .prepare(`${PROJECT_SUMMARY_SQL} WHERE p.id = ?`)
+      .get(projectId) as unknown as ProjectRow;
+
+    return c.json({ project: mapProjectSummary(row) }, 201);
+  });
+
+  // プロジェクト詳細取得（街区ポリゴン＋訪問ピン簡易一覧）
+  app.get('/:id', (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) {
+      return c.json({ error: '無効なプロジェクトIDです。' }, 400);
+    }
+
+    const row = db
+      .prepare(`${PROJECT_SUMMARY_SQL} WHERE p.id = ?`)
+      .get(id) as unknown as ProjectRow | undefined;
+
+    if (!row) {
+      return c.json({ error: 'プロジェクトが見つかりません。' }, 404);
+    }
+
+    const districtRows = db
+      .prepare(
+        `SELECT id, project_id, name, full_name, loa_uri, status, geojson, center_lat, center_lng, bbox, updated_at
+         FROM districts
+         WHERE project_id = ?
+         ORDER BY name COLLATE NOCASE ASC`
+      )
+      .all(id) as unknown as Array<{
+      id: number;
+      project_id: number;
+      name: string;
+      full_name: string;
+      loa_uri: string;
+      status: DistrictStatus;
+      geojson: string;
+      center_lat: number;
+      center_lng: number;
+      bbox: string;
+      updated_at: string;
+    }>;
+
+    const spotRows = db
+      .prepare(
+        `SELECT id, district_id, name, lat, lng
+         FROM spots
+         WHERE project_id = ?
+         ORDER BY id ASC`
+      )
+      .all(id) as unknown as Array<{
+      id: number;
+      district_id: number;
+      name: string;
+      lat: number;
+      lng: number;
+    }>;
+
+    const spotsByDistrict = new Map<number, SpotPin[]>();
+    for (const s of spotRows) {
+      const list = spotsByDistrict.get(s.district_id) ?? [];
+      list.push({
+        id: s.id,
+        districtId: s.district_id,
+        name: s.name,
+        lat: s.lat,
+        lng: s.lng,
+      });
+      spotsByDistrict.set(s.district_id, list);
+    }
+
+    const districts: DistrictSummary[] = districtRows.map((d) => {
+      const pins = spotsByDistrict.get(d.id) ?? [];
+      return {
+        id: d.id,
+        projectId: d.project_id,
+        name: d.name,
+        fullName: d.full_name,
+        loaUri: d.loa_uri,
+        status: d.status,
+        geojson: JSON.parse(d.geojson) as GeoJsonGeometry,
+        centerLat: d.center_lat,
+        centerLng: d.center_lng,
+        bbox: JSON.parse(d.bbox) as BBox,
+        spotCount: pins.length,
+        spots: pins,
+        updatedAt: d.updated_at,
+      };
+    });
+
+    const detail: ProjectDetail = {
+      ...mapProjectSummary(row),
+      districts,
+    };
+
+    return c.json(detail);
+  });
+
+  // 街区データ再取得
+  app.post('/:id/reload', (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) {
+      return c.json({ error: '無効なプロジェクトIDです。' }, 400);
+    }
+
+    const project = db
+      .prepare('SELECT id, name, loa_uri FROM projects WHERE id = ?')
+      .get(id) as { id: number; name: string; loa_uri: string } | undefined;
+
+    if (!project) {
+      return c.json({ error: 'プロジェクトが見つかりません。' }, 404);
+    }
+
+    db.prepare(
+      `UPDATE projects SET load_status = 'loading', load_error = NULL, updated_at = datetime('now') WHERE id = ?`
+    ).run(id);
+
+    void loadProjectDistricts(db, project.id, project.loa_uri, project.name, loaFetcher);
+
+    const row = db
+      .prepare(`${PROJECT_SUMMARY_SQL} WHERE p.id = ?`)
+      .get(id) as unknown as ProjectRow;
+
+    return c.json({ project: mapProjectSummary(row) });
+  });
+
+  // ロケ地リセット
+  app.post('/:id/reset', async (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) {
+      return c.json({ error: '無効なプロジェクトIDです。' }, 400);
+    }
+
+    const project = db.prepare('SELECT id FROM projects WHERE id = ?').get(id) as { id: number } | undefined;
+    if (!project) {
+      return c.json({ error: 'プロジェクトが見つかりません。' }, 404);
+    }
+
+    const body = (await c.req.json().catch(() => ({}))) as { deleteSpots?: boolean };
+    const deleteSpots = body?.deleteSpots === true;
+
+    let deletedSpots = 0;
+    let photoFilenames: string[] = [];
+
+    if (deleteSpots) {
+      const photos = db
+        .prepare(
+          `SELECT sp.filename
+           FROM spot_photos sp
+           INNER JOIN spots s ON s.id = sp.spot_id
+           WHERE s.project_id = ?`
+        )
+        .all(id) as unknown as Array<{ filename: string }>;
+      photoFilenames = photos.map((p) => p.filename);
+
+      const spotDel = db.prepare('DELETE FROM spots WHERE project_id = ?').run(id);
+      deletedSpots = Number(spotDel.changes);
+    }
+
+    const resetResult = db
+      .prepare(
+        `UPDATE districts
+         SET status = 'unvisited', updated_at = datetime('now')
+         WHERE project_id = ? AND status != 'unvisited'`
+      )
+      .run(id);
+
+    db.prepare(`UPDATE projects SET updated_at = datetime('now') WHERE id = ?`).run(id);
+
+    if (photoFilenames.length > 0) {
+      await removePhotoFiles(uploadsDir, photoFilenames);
+    }
+
+    return c.json({
+      projectId: id,
+      resetDistricts: Number(resetResult.changes),
+      deletedSpots,
+    });
+  });
+
+  // プロジェクト削除
+  app.delete('/:id', async (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) {
+      return c.json({ error: '無効なプロジェクトIDです。' }, 400);
+    }
+
+    const project = db.prepare('SELECT id FROM projects WHERE id = ?').get(id) as { id: number } | undefined;
+    if (!project) {
+      return c.json({ error: 'プロジェクトが見つかりません。' }, 404);
+    }
+
+    const photos = db
+      .prepare(
+        `SELECT sp.filename
+         FROM spot_photos sp
+         INNER JOIN spots s ON s.id = sp.spot_id
+         WHERE s.project_id = ?`
+      )
+      .all(id) as unknown as Array<{ filename: string }>;
+
+    db.prepare('DELETE FROM projects WHERE id = ?').run(id);
+
+    if (photos.length > 0) {
+      await removePhotoFiles(
+        uploadsDir,
+        photos.map((p) => p.filename)
+      );
+    }
+
+    return c.json({ deleted: true, id });
+  });
+
+  return app;
+}

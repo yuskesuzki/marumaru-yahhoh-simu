@@ -1,0 +1,627 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useNavigate, useParams } from 'react-router-dom';
+import maplibregl, { type Map as MapLibreMap, type Marker, type StyleSpecification } from 'maplibre-gl';
+import {
+  AlertCircle,
+  ArrowLeft,
+  CheckCircle2,
+  Crosshair,
+  Loader2,
+  Lock,
+  MapPin,
+  PlayCircle,
+  Target,
+} from 'lucide-react';
+import type { DistrictDetail, DistrictStatus, SpotItem } from '../../shared/types';
+import { api } from '../api/client';
+import { SpotDialog } from '../components/SpotDialog';
+import { useToast } from '../components/Toast';
+
+type BaseMapId = 'osm' | 'gsi-std' | 'gsi-pale' | 'gsi-photo';
+
+const BASE_MAPS: Array<{ id: BaseMapId; label: string }> = [
+  { id: 'osm', label: 'OpenStreetMap' },
+  { id: 'gsi-std', label: '地理院地図（標準）' },
+  { id: 'gsi-pale', label: '地理院地図（淡色）' },
+  { id: 'gsi-photo', label: '地理院地図（写真）' },
+];
+
+function createCombinedMapStyle(initialBaseMap: BaseMapId): StyleSpecification {
+  const vis = (id: BaseMapId) => (id === initialBaseMap ? 'visible' : 'none');
+
+  return {
+    version: 8,
+    sources: {
+      osm: {
+        type: 'raster',
+        tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'],
+        tileSize: 256,
+        attribution: '© OpenStreetMap contributors',
+        maxzoom: 19,
+      },
+      'gsi-std': {
+        type: 'raster',
+        tiles: ['https://cyberjapandata.gsi.go.jp/xyz/std/{z}/{x}/{y}.png'],
+        tileSize: 256,
+        attribution: '© 国土地理院',
+        maxzoom: 18,
+      },
+      'gsi-pale': {
+        type: 'raster',
+        tiles: ['https://cyberjapandata.gsi.go.jp/xyz/pale/{z}/{x}/{y}.png'],
+        tileSize: 256,
+        attribution: '© 国土地理院',
+        maxzoom: 18,
+      },
+      'gsi-photo': {
+        type: 'raster',
+        tiles: ['https://cyberjapandata.gsi.go.jp/xyz/seamlessphoto/{z}/{x}/{y}.jpg'],
+        tileSize: 256,
+        attribution: '© 国土地理院',
+        maxzoom: 18,
+      },
+    },
+    layers: [
+      { id: 'layer-osm', type: 'raster', source: 'osm', layout: { visibility: vis('osm') } },
+      { id: 'layer-gsi-std', type: 'raster', source: 'gsi-std', layout: { visibility: vis('gsi-std') } },
+      { id: 'layer-gsi-pale', type: 'raster', source: 'gsi-pale', layout: { visibility: vis('gsi-pale') } },
+      { id: 'layer-gsi-photo', type: 'raster', source: 'gsi-photo', layout: { visibility: vis('gsi-photo') } },
+    ],
+  };
+}
+
+function createPinElement(label: string, variant: 'saved' | 'temp'): HTMLElement {
+  const wrapper = document.createElement('button');
+  wrapper.type = 'button';
+  wrapper.className = 'group relative flex flex-col items-center cursor-pointer focus:outline-none';
+  wrapper.setAttribute('aria-label', label);
+
+  const color = variant === 'temp' ? '#2563eb' : '#ea580c';
+  wrapper.innerHTML = `
+    <span style="transform-origin: bottom center; transition: transform 150ms;" class="block group-hover:scale-110">
+      <svg width="32" height="40" viewBox="0 0 32 40" fill="none" xmlns="http://www.w3.org/2000/svg" style="filter: drop-shadow(0 2px 4px rgba(0,0,0,0.35));">
+        <path d="M16 38C16 38 4 24.5 4 14.5C4 7.87 9.37 2.5 16 2.5C22.63 2.5 28 7.87 28 14.5C28 24.5 16 38 16 38Z" fill="${color}" stroke="#FFFFFF" stroke-width="2.5"/>
+        <circle cx="16" cy="14.5" r="5" fill="#FFFFFF"/>
+      </svg>
+    </span>
+    ${
+      variant === 'saved'
+        ? `<span style="position:absolute; top:38px; white-space:nowrap; max-width:140px; overflow:hidden; text-overflow:ellipsis;" class="rounded-md bg-white/95 px-1.5 py-0.5 text-[11px] font-bold text-slate-900 shadow border border-slate-200">${escapeHtml(label)}</span>`
+        : ''
+    }
+  `;
+  return wrapper;
+}
+
+function escapeHtml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function districtPolygonColors(status: DistrictStatus): { fill: string; line: string } {
+  if (status === 'completed') {
+    return { fill: '#22c55e', line: '#15803d' };
+  }
+  if (status === 'selected') {
+    return { fill: '#ef4444', line: '#b91c1c' };
+  }
+  return { fill: '#f97316', line: '#c2410c' };
+}
+
+export function WalkMapPage() {
+  const { projectId, districtId } = useParams<{ projectId: string; districtId: string }>();
+  const navigate = useNavigate();
+  const { showToast } = useToast();
+
+  const numericDistrictId = Number(districtId);
+  const numericProjectId = Number(projectId);
+
+  const [district, setDistrict] = useState<DistrictDetail | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [baseMap, setBaseMap] = useState<BaseMapId>('osm');
+  const [statusUpdating, setStatusUpdating] = useState(false);
+  const [locating, setLocating] = useState(false);
+
+  // ダイアログ状態
+  const [dialogState, setDialogState] = useState<{
+    open: boolean;
+    mode: 'create' | 'edit';
+    lat: number;
+    lng: number;
+    spot: SpotItem | null;
+  }>({ open: false, mode: 'create', lat: 0, lng: 0, spot: null });
+
+  const mapContainerRef = useRef<HTMLDivElement>(null);
+  const mapRef = useRef<MapLibreMap | null>(null);
+  const mapReadyRef = useRef(false);
+  const spotMarkersRef = useRef<Marker[]>([]);
+  const tempMarkerRef = useRef<Marker | null>(null);
+  const userMarkerRef = useRef<Marker | null>(null);
+  const statusRef = useRef<DistrictStatus>('unvisited');
+
+  const isCompleted = district?.status === 'completed';
+
+  useEffect(() => {
+    if (district) {
+      statusRef.current = district.status;
+    }
+  }, [district]);
+
+  const fetchDistrict = useCallback(async () => {
+    if (!Number.isInteger(numericDistrictId) || numericDistrictId <= 0) {
+      setError('無効な街区IDです。');
+      setLoading(false);
+      return;
+    }
+    try {
+      const data = await api.getDistrict(numericDistrictId);
+      setDistrict(data);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '街区データの取得に失敗しました。');
+    } finally {
+      setLoading(false);
+    }
+  }, [numericDistrictId]);
+
+  useEffect(() => {
+    void fetchDistrict();
+  }, [fetchDistrict]);
+
+  // 街区ポリゴンの色・形状をマップへ反映
+  const syncPolygonLayer = useCallback((map: MapLibreMap, data: DistrictDetail) => {
+    const featureCollection = {
+      type: 'FeatureCollection' as const,
+      features: [
+        {
+          type: 'Feature' as const,
+          geometry: data.geojson,
+          properties: { name: data.name },
+        },
+      ],
+    };
+
+    const colors = districtPolygonColors(data.status);
+    const source = map.getSource('district-polygon') as maplibregl.GeoJSONSource | undefined;
+
+    if (source) {
+      source.setData(featureCollection as GeoJSON.GeoJSON);
+      map.setPaintProperty('district-fill', 'fill-color', colors.fill);
+      map.setPaintProperty('district-outline', 'line-color', colors.line);
+    } else {
+      map.addSource('district-polygon', {
+        type: 'geojson',
+        data: featureCollection as GeoJSON.GeoJSON,
+      });
+      map.addLayer({
+        id: 'district-fill',
+        type: 'fill',
+        source: 'district-polygon',
+        paint: {
+          'fill-color': colors.fill,
+          'fill-opacity': 0.22,
+        },
+      });
+      map.addLayer({
+        id: 'district-outline',
+        type: 'line',
+        source: 'district-polygon',
+        paint: {
+          'line-color': colors.line,
+          'line-width': 3.5,
+          'line-opacity': 0.92,
+        },
+      });
+    }
+  }, []);
+
+  // MapLibre 初期化（1回のみ）
+  useEffect(() => {
+    if (!district || !mapContainerRef.current || mapRef.current) return;
+
+    const [minLng, minLat, maxLng, maxLat] = district.bbox;
+    const map = new maplibregl.Map({
+      container: mapContainerRef.current,
+      style: createCombinedMapStyle('osm'),
+      center: [district.centerLng, district.centerLat],
+      zoom: 15,
+      attributionControl: { compact: true },
+    });
+
+    map.addControl(new maplibregl.NavigationControl({ showCompass: true }), 'bottom-right');
+    mapRef.current = map;
+
+    map.on('load', () => {
+      mapReadyRef.current = true;
+      syncPolygonLayer(map, district);
+
+      if (Number.isFinite(minLng) && Number.isFinite(minLat) && (maxLng > minLng || maxLat > minLat)) {
+        map.fitBounds(
+          [
+            [minLng, minLat],
+            [maxLng, maxLat],
+          ],
+          { padding: 48, maxZoom: 17, duration: 0 }
+        );
+      }
+    });
+
+    map.on('click', (e) => {
+      // 既存ピン上のクリックは Marker 側のイベントで処理するため無視
+      const target = e.originalEvent.target as HTMLElement | null;
+      if (target?.closest('.maplibregl-marker')) return;
+
+      if (statusRef.current === 'completed') {
+        showToast('ロケ完了済みのため新規登録はできません。「ロケ再開」を押してください。', 'info');
+        return;
+      }
+
+      const { lng, lat } = e.lngLat;
+
+      tempMarkerRef.current?.remove();
+      tempMarkerRef.current = new maplibregl.Marker({
+        element: createPinElement('新しい訪問地点', 'temp'),
+        anchor: 'bottom',
+      })
+        .setLngLat([lng, lat])
+        .addTo(map);
+
+      setDialogState({
+        open: true,
+        mode: 'create',
+        lat,
+        lng,
+        spot: null,
+      });
+    });
+
+    return () => {
+      tempMarkerRef.current?.remove();
+      tempMarkerRef.current = null;
+      userMarkerRef.current?.remove();
+      userMarkerRef.current = null;
+      spotMarkersRef.current.forEach((m) => m.remove());
+      spotMarkersRef.current = [];
+      mapReadyRef.current = false;
+      map.remove();
+      mapRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [Boolean(district)]);
+
+  // 街区データ更新時のポリゴン色更新
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReadyRef.current || !district) return;
+    syncPolygonLayer(map, district);
+  }, [district, syncPolygonLayer]);
+
+  // 背景地図切替（setStyle を使わず visibility 切替でポリゴン消失を防止）
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReadyRef.current) return;
+    for (const bm of BASE_MAPS) {
+      const layerId = `layer-${bm.id}`;
+      if (map.getLayer(layerId)) {
+        map.setLayoutProperty(layerId, 'visibility', bm.id === baseMap ? 'visible' : 'none');
+      }
+    }
+  }, [baseMap]);
+
+  // 訪問地点ピンの同期
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !district) return;
+
+    spotMarkersRef.current.forEach((m) => m.remove());
+    spotMarkersRef.current = district.spots.map((spot) => {
+      const el = createPinElement(spot.name, 'saved');
+      el.addEventListener('click', (e) => {
+        e.stopPropagation();
+        tempMarkerRef.current?.remove();
+        tempMarkerRef.current = null;
+        setDialogState({
+          open: true,
+          mode: 'edit',
+          lat: spot.lat,
+          lng: spot.lng,
+          spot,
+        });
+      });
+
+      return new maplibregl.Marker({ element: el, anchor: 'bottom' })
+        .setLngLat([spot.lng, spot.lat])
+        .addTo(map);
+    });
+  }, [district]);
+
+  const handleCloseDialog = () => {
+    tempMarkerRef.current?.remove();
+    tempMarkerRef.current = null;
+    setDialogState((prev) => ({ ...prev, open: false }));
+  };
+
+  const handleSaveSpot = async (formData: FormData) => {
+    if (!district) return;
+    if (dialogState.mode === 'create') {
+      const created = await api.createSpot(district.id, formData);
+      setDistrict((prev) => (prev ? { ...prev, spots: [...prev.spots, created] } : prev));
+      showToast(`「${created.name}」を記録しました`, 'success');
+    } else if (dialogState.spot) {
+      const updated = await api.updateSpot(dialogState.spot.id, formData);
+      setDistrict((prev) =>
+        prev
+          ? {
+              ...prev,
+              spots: prev.spots.map((s) => (s.id === updated.id ? updated : s)),
+            }
+          : prev
+      );
+      showToast(`「${updated.name}」を更新しました`, 'success');
+    }
+    handleCloseDialog();
+  };
+
+  const handleDeleteSpot = async (spotId: number) => {
+    await api.deleteSpot(spotId);
+    setDistrict((prev) =>
+      prev ? { ...prev, spots: prev.spots.filter((s) => s.id !== spotId) } : prev
+    );
+    showToast('訪問地点を削除しました', 'success');
+    handleCloseDialog();
+  };
+
+  const handleToggleComplete = async () => {
+    if (!district || statusUpdating) return;
+    const nextStatus: DistrictStatus = district.status === 'completed' ? 'selected' : 'completed';
+    setStatusUpdating(true);
+    try {
+      await api.updateDistrictStatus(district.id, nextStatus);
+      setDistrict((prev) => (prev ? { ...prev, status: nextStatus } : prev));
+      showToast(
+        nextStatus === 'completed'
+          ? `「${district.name}」をロケ完了にしました！`
+          : `「${district.name}」のロケを再開しました`,
+        'success'
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'ステータス更新に失敗しました', 'error');
+    } finally {
+      setStatusUpdating(false);
+    }
+  };
+
+  const handleLocateMe = () => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    if (!navigator.geolocation) {
+      showToast('このブラウザでは現在位置の取得に対応していません。', 'error');
+      return;
+    }
+
+    setLocating(true);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setLocating(false);
+        const { longitude, latitude } = pos.coords;
+
+        if (!userMarkerRef.current) {
+          const el = document.createElement('div');
+          el.className = 'user-location-marker';
+          el.title = '現在位置';
+          userMarkerRef.current = new maplibregl.Marker({ element: el, anchor: 'center' })
+            .setLngLat([longitude, latitude])
+            .addTo(map);
+        } else {
+          userMarkerRef.current.setLngLat([longitude, latitude]);
+        }
+
+        map.flyTo({
+          center: [longitude, latitude],
+          zoom: Math.max(map.getZoom(), 16),
+          essential: true,
+        });
+      },
+      (err) => {
+        setLocating(false);
+        const isInsecure = !window.isSecureContext;
+        if (isInsecure) {
+          showToast(
+            '現在位置の取得には HTTPS 接続または localhost が必要です。',
+            'error'
+          );
+        } else if (err.code === err.PERMISSION_DENIED) {
+          showToast('位置情報の利用が許可されていません。ブラウザの設定を確認してください。', 'error');
+        } else {
+          showToast('現在位置を取得できませんでした。時間をおいて再度お試しください。', 'error');
+        }
+      },
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 5000 }
+    );
+  };
+
+  const handleFitDistrict = () => {
+    const map = mapRef.current;
+    if (!map || !district) return;
+    const [minLng, minLat, maxLng, maxLat] = district.bbox;
+    map.fitBounds(
+      [
+        [minLng, minLat],
+        [maxLng, maxLat],
+      ],
+      { padding: 48, maxZoom: 17 }
+    );
+  };
+
+  if (loading) {
+    return (
+      <div className="flex h-full items-center justify-center bg-slate-50 text-sm text-slate-600">
+        <Loader2 className="mr-2 h-5 w-5 animate-spin text-orange-500" />
+        街歩き地図を読み込んでいます...
+      </div>
+    );
+  }
+
+  if (error || !district) {
+    return (
+      <div className="flex h-full flex-col items-center justify-center gap-4 bg-slate-50 p-6 text-center">
+        <AlertCircle className="h-10 w-10 text-red-500" />
+        <p className="text-sm font-bold text-slate-800">{error ?? '街区が見つかりません。'}</p>
+        <button
+          type="button"
+          onClick={() => navigate(`/projects/${numericProjectId}`)}
+          className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-orange-500 px-4 text-sm font-bold text-white"
+        >
+          <ArrowLeft className="h-4 w-4" />
+          街区地図へ戻る
+        </button>
+      </div>
+    );
+  }
+
+  const statusBadge =
+    district.status === 'completed'
+      ? { label: 'ロケ完了', cls: 'bg-emerald-100 text-emerald-800 border-emerald-200' }
+      : district.status === 'selected'
+        ? { label: 'ロケ地決定済', cls: 'bg-red-100 text-red-800 border-red-200' }
+        : { label: '未ロケ', cls: 'bg-slate-100 text-slate-700 border-slate-200' };
+
+  return (
+    <div className="flex h-full flex-col bg-slate-100">
+      {/* ヘッダー */}
+      <header className="z-20 shrink-0 border-b border-slate-200 bg-white shadow-sm">
+        <div className="flex items-center justify-between gap-2 px-3 py-2.5 sm:px-4">
+          <div className="flex min-w-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => navigate(`/projects/${district.projectId}`)}
+              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"
+              aria-label="街区表示モードへ戻る"
+            >
+              <ArrowLeft className="h-4 w-4" />
+            </button>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h1 className="truncate text-base font-black text-slate-900 sm:text-lg">
+                  {district.name}
+                </h1>
+                <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-bold ${statusBadge.cls}`}>
+                  {statusBadge.label}
+                </span>
+              </div>
+              <p className="truncate text-[11px] font-medium text-slate-500">
+                {district.projectName} ・ 訪問地点 {district.spots.length} 件
+              </p>
+            </div>
+          </div>
+
+          {/* ロケ完了 / ロケ再開ボタン */}
+          <button
+            type="button"
+            onClick={handleToggleComplete}
+            disabled={statusUpdating}
+            className={`inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl px-3.5 text-xs font-extrabold text-white shadow-sm transition active:scale-[0.98] disabled:opacity-60 sm:text-sm ${
+              isCompleted
+                ? 'bg-amber-500 hover:bg-amber-600'
+                : 'bg-emerald-600 hover:bg-emerald-700'
+            }`}
+          >
+            {isCompleted ? (
+              <>
+                <PlayCircle className="h-4 w-4" />
+                ロケ再開
+              </>
+            ) : (
+              <>
+                <CheckCircle2 className="h-4 w-4" />
+                ロケ完了
+              </>
+            )}
+          </button>
+        </div>
+
+        {/* ロケ完了ロック通知バナー */}
+        {isCompleted && (
+          <div className="flex items-center justify-center gap-1.5 border-t border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-bold text-emerald-800">
+            <Lock className="h-3.5 w-3.5 shrink-0" />
+            ロケ完了済みのため新規登録はできません（「ロケ再開」で編集可能）
+          </div>
+        )}
+      </header>
+
+      {/* 地図エリア */}
+      <main className="relative flex-1 overflow-hidden">
+        <div ref={mapContainerRef} className="h-full w-full" />
+
+        {/* 左上: 背景地図切替セレクトボックス */}
+        <div className="absolute left-3 top-3 z-10 flex items-center gap-2">
+          <select
+            value={baseMap}
+            onChange={(e) => setBaseMap(e.target.value as BaseMapId)}
+            aria-label="背景地図を選択"
+            className="h-10 rounded-xl border border-slate-200 bg-white/95 px-3 text-xs font-bold text-slate-800 shadow-md backdrop-blur outline-none focus:border-orange-500 sm:text-sm"
+          >
+            {BASE_MAPS.map((bm) => (
+              <option key={bm.id} value={bm.id}>
+                {bm.label}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {/* 右上: 現在位置 & 街区に戻るボタン */}
+        <div className="absolute right-3 top-3 z-10 flex flex-col gap-2">
+          <button
+            type="button"
+            onClick={handleLocateMe}
+            disabled={locating}
+            className="flex h-11 w-11 items-center justify-center rounded-xl border border-slate-200 bg-white/95 text-blue-600 shadow-md backdrop-blur transition hover:bg-blue-50 active:scale-95 disabled:opacity-60"
+            aria-label="現在位置を表示"
+            title="現在位置へ移動"
+          >
+            {locating ? (
+              <Loader2 className="h-5 w-5 animate-spin" />
+            ) : (
+              <Crosshair className="h-5 w-5" />
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={handleFitDistrict}
+            className="flex h-11 w-11 items-center justify-center rounded-xl border border-slate-200 bg-white/95 text-slate-700 shadow-md backdrop-blur transition hover:bg-slate-50 active:scale-95"
+            aria-label="街区全体を表示"
+            title="街区全体に戻る"
+          >
+            <Target className="h-5 w-5" />
+          </button>
+        </div>
+
+        {/* 下部中央ヒント */}
+        {!isCompleted && (
+          <div className="pointer-events-none absolute bottom-4 left-3 z-10 inline-flex items-center gap-1.5 rounded-xl bg-white/90 px-3 py-1.5 text-xs font-semibold text-slate-700 shadow-md backdrop-blur">
+            <MapPin className="h-3.5 w-3.5 text-orange-500" />
+            地図をタップして訪問地点を記録
+          </div>
+        )}
+      </main>
+
+      {/* 訪問地点ダイアログ */}
+      <SpotDialog
+        open={dialogState.open}
+        mode={dialogState.mode}
+        readOnly={isCompleted}
+        lat={dialogState.lat}
+        lng={dialogState.lng}
+        spot={dialogState.spot}
+        onClose={handleCloseDialog}
+        onSave={handleSaveSpot}
+        onDelete={handleDeleteSpot}
+      />
+    </div>
+  );
+}

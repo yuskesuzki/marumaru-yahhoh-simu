@@ -1,0 +1,126 @@
+export type DistrictStatus = 'unvisited' | 'selected' | 'completed';
+
+export type ProjectLoadStatus = 'loading' | 'ready' | 'error';
+
+export type BBox = [number, number, number, number]; // [minLng, minLat, maxLng, maxLat]
+
+export interface MunicipalityMaster {
+  prefecture: string;
+  municipality: string;
+  fullName: string;
+  loaUri: string;
+}
+
+export interface GeoJsonGeometry {
+  type: 'Polygon' | 'MultiPolygon';
+  coordinates: number[][][] | number[][][][];
+}
+
+export interface GeoJsonFeature {
+  type: 'Feature';
+  geometry: GeoJsonGeometry;
+  properties?: Record<string, unknown>;
+}
+
+export interface SpotPhoto {
+  id: number;
+  spotId: number;
+  filename: string;
+  url: string;
+  originalName: string;
+  mimeType: string;
+  createdAt: string;
+}
+
+export interface SpotPin {
+  id: number;
+  districtId: number;
+  name: string;
+  lat: number;
+  lng: number;
+}
+
+export interface SpotItem {
+  id: number;
+  districtId: number;
+  projectId: number;
+  name: string;
+  comment: string;
+  lat: number;
+  lng: number;
+  createdAt: string;
+  updatedAt: string;
+  photos: SpotPhoto[];
+}
+
+export interface ProjectSummary {
+  id: number;
+  name: string;
+  prefecture: string;
+  municipality: string;
+  loaUri: string;
+  loadStatus: ProjectLoadStatus;
+  loadTotal: number;
+  loadDone: number;
+  loadError: string | null;
+  totalDistricts: number;
+  completedDistricts: number;
+  selectedDistricts: number;
+  unvisitedDistricts: number;
+  spotCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DistrictSummary {
+  id: number;
+  projectId: number;
+  name: string;
+  fullName: string;
+  loaUri: string;
+  status: DistrictStatus;
+  geojson: GeoJsonGeometry;
+  centerLat: number;
+  centerLng: number;
+  bbox: BBox;
+  spotCount: number;
+  spots: SpotPin[];
+  updatedAt: string;
+}
+
+export interface ProjectDetail extends ProjectSummary {
+  districts: DistrictSummary[];
+}
+
+export interface DistrictDetail {
+  id: number;
+  projectId: number;
+  projectName: string;
+  prefecture: string;
+  municipality: string;
+  name: string;
+  fullName: string;
+  loaUri: string;
+  status: DistrictStatus;
+  geojson: GeoJsonGeometry;
+  centerLat: number;
+  centerLng: number;
+  bbox: BBox;
+  spots: SpotItem[];
+  updatedAt: string;
+}
+
+export interface CreateProjectResponse {
+  project: ProjectSummary;
+}
+
+export interface CreateProjectConflictResponse {
+  error: string;
+  existingProjectId: number;
+}
+
+export interface ResetProjectResponse {
+  projectId: number;
+  resetDistricts: number;
+  deletedSpots: number;
+}
