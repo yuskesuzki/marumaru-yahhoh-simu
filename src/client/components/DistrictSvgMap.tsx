@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Minus, Plus, RotateCcw } from 'lucide-react';
+import { MapPin, Minus, Plus, RotateCcw } from 'lucide-react';
 import type { DistrictStatus, DistrictSummary } from '../../shared/types';
 import {
   computeOverallBBox,
@@ -111,6 +111,7 @@ export function DistrictSvgMap({
   const [viewport, setViewport] = useState<ViewportSize | null>(null);
   const [viewBox, setViewBox] = useState<ViewBox>({ x: 0, y: 0, w: 1000, h: 1000 });
   const [hoveredId, setHoveredId] = useState<number | null>(null);
+  const [hoveredPinId, setHoveredPinId] = useState<number | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [labelMode, setLabelMode] = useState<'auto' | 'all'>('auto');
 
@@ -346,6 +347,7 @@ export function DistrictSvgMap({
         startVb: viewBox,
       };
       suppressClickRef.current = true;
+      setHoveredPinId(null);
       setIsDragging(true);
     }
   };
@@ -396,6 +398,7 @@ export function DistrictSvgMap({
       if (!dragStartRef.current.moved && Math.hypot(dxPx, dyPx) > CLICK_THRESHOLD_PX) {
         dragStartRef.current.moved = true;
         suppressClickRef.current = true;
+        setHoveredPinId(null);
         setIsDragging(true);
       }
       if (dragStartRef.current.moved) {
@@ -422,6 +425,11 @@ export function DistrictSvgMap({
       dragStartRef.current = null;
       setIsDragging(false);
     }
+  };
+
+  const handlePointerLeave = (e: React.PointerEvent<HTMLDivElement>) => {
+    handlePointerUpOrCancel(e);
+    setHoveredPinId(null);
   };
 
   const handleDistrictSelect = (district: DistrictSummary) => {
@@ -561,6 +569,37 @@ export function DistrictSvgMap({
   const invUnit = 1 / Math.max(pxPerUnit, 1e-6);
   const pinUnitScale = invUnit * 1.0;
   const hoveredItem = hoveredId !== null ? items.find((i) => i.district.id === hoveredId) : null;
+  const allPinEntries = useMemo(() => {
+    const entries = items.flatMap(({ district, pins }) =>
+      pins.map((pin) => ({ district, pin }))
+    );
+    if (hoveredPinId !== null) {
+      entries.sort((a, b) => Number(a.pin.id === hoveredPinId) - Number(b.pin.id === hoveredPinId));
+    }
+    return entries;
+  }, [items, hoveredPinId]);
+
+  const hoveredPinEntry = useMemo(() => {
+    if (hoveredPinId === null) return null;
+    return allPinEntries.find((entry) => entry.pin.id === hoveredPinId) ?? null;
+  }, [allPinEntries, hoveredPinId]);
+
+  const pinPopupPos = useMemo(() => {
+    if (!hoveredPinEntry || !viewport || isDragging) return null;
+    const sx = (hoveredPinEntry.pin.x - viewBox.x) * pxPerUnit + renderOffsetX;
+    const sy = (hoveredPinEntry.pin.y - viewBox.y) * pxPerUnit + renderOffsetY;
+    if (sx < -20 || sx > viewport.w + 20 || sy < -20 || sy > viewport.h + 20) {
+      return null;
+    }
+    const showBelow = sy < 76;
+    const halfClamp = Math.min(96, viewport.w / 2);
+    const left = Math.min(Math.max(sx, halfClamp), Math.max(halfClamp, viewport.w - halfClamp));
+    return {
+      left,
+      top: showBelow ? sy + 10 : sy - 38,
+      transform: showBelow ? 'translate(-50%, 0)' : 'translate(-50%, -100%)',
+    };
+  }, [hoveredPinEntry, viewport, isDragging, viewBox, pxPerUnit, renderOffsetX, renderOffsetY]);
 
   return (
     <div
@@ -570,7 +609,7 @@ export function DistrictSvgMap({
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUpOrCancel}
       onPointerCancel={handlePointerUpOrCancel}
-      onPointerLeave={handlePointerUpOrCancel}
+      onPointerLeave={handlePointerLeave}
       className={`relative h-full w-full overflow-hidden bg-[#f8fafc] touch-none select-none ${
         isDragging ? 'cursor-grabbing' : 'cursor-grab'
       }`}
@@ -636,27 +675,65 @@ export function DistrictSvgMap({
           </g>
 
           {/* 訪問地点ピン層 */}
-          <g className="pointer-events-none">
-            {items.map(({ district, pins }) =>
-              pins.map((pin) => (
+          <g>
+            {allPinEntries.map(({ district, pin }) => {
+              const isPinHovered = hoveredPinId === pin.id;
+              const scale = pinUnitScale * (isPinHovered ? 1.22 : 1);
+              return (
                 <g
                   key={`pin-${pin.id}`}
-                  transform={`translate(${pin.x}, ${pin.y}) scale(${pinUnitScale})`}
+                  className="cursor-pointer"
+                  transform={`translate(${pin.x}, ${pin.y}) scale(${scale})`}
+                  onMouseEnter={() => {
+                    setHoveredPinId(pin.id);
+                    setHoveredId(district.id);
+                  }}
+                  onMouseLeave={() =>
+                    setHoveredPinId((prev) => (prev === pin.id ? null : prev))
+                  }
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleDistrictSelect(district);
+                  }}
                 >
-                  <title>{`${district.name}: ${pin.name}`}</title>
+                  <circle cx="0" cy="-14" r="14" fill="transparent" />
                   <ellipse cx="0" cy="0" rx="5" ry="2.2" fill="rgba(15,23,42,0.28)" />
                   <path
                     d="M0,0 C-5,-7 -10,-12 -10,-18 A10,10 0 1,1 10,-18 C10,-12 5,-7 0,0 Z"
-                    fill="#f97316"
+                    fill={isPinHovered ? '#ea580c' : '#f97316'}
                     stroke="#ffffff"
-                    strokeWidth="2.2"
+                    strokeWidth={isPinHovered ? 2.6 : 2.2}
                   />
                   <circle cx="0" cy="-18" r="3.6" fill="#ffffff" />
                 </g>
-              ))
-            )}
+              );
+            })}
           </g>
         </svg>
+      )}
+
+      {/* 訪問地点ピンホバー時のカスタムポップアップ */}
+      {hoveredPinEntry && pinPopupPos && (
+        <div
+          className="pointer-events-none absolute z-20 rounded-xl border border-orange-200 bg-white/95 px-2.5 py-1.5 shadow-lg backdrop-blur"
+          style={{
+            left: `${pinPopupPos.left}px`,
+            top: `${pinPopupPos.top}px`,
+            transform: pinPopupPos.transform,
+          }}
+        >
+          <div className="flex items-start gap-1.5">
+            <MapPin className="mt-0.5 h-3.5 w-3.5 shrink-0 text-orange-500" />
+            <div className="min-w-0">
+              <p className="line-clamp-2 max-w-[220px] text-xs font-extrabold leading-snug text-slate-900">
+                {hoveredPinEntry.pin.name}
+              </p>
+              <p className="max-w-[220px] truncate text-[10px] font-semibold text-slate-500">
+                {hoveredPinEntry.district.name}
+              </p>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* ホバー中の街区情報チップ（PC向け） */}

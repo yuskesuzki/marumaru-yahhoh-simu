@@ -22,6 +22,7 @@ import {
 import type { DistrictDetail, DistrictStatus, SpotItem } from '../../shared/types';
 import { api } from '../api/client';
 import { SpotDialog } from '../components/SpotDialog';
+import { SpotListFloatTable } from '../components/SpotListFloatTable';
 import { useToast } from '../components/Toast';
 import { geocodeAddress } from '../utils/geocoder';
 
@@ -78,7 +79,11 @@ function createCombinedMapStyle(initialBaseMap: BaseMapId): StyleSpecification {
   };
 }
 
-function createPinElement(label: string, variant: 'saved' | 'temp' | 'moving'): HTMLElement {
+function createPinElement(
+  label: string,
+  variant: 'saved' | 'temp' | 'moving',
+  isSelected = false
+): HTMLElement {
   const wrapper = document.createElement('button');
   wrapper.type = 'button';
   wrapper.className = `group relative flex flex-col items-center focus:outline-none ${
@@ -87,18 +92,30 @@ function createPinElement(label: string, variant: 'saved' | 'temp' | 'moving'): 
   wrapper.setAttribute('aria-label', label);
 
   const color = variant === 'saved' ? '#ea580c' : '#2563eb';
+  const highlightedSaved = variant === 'saved' && isSelected;
+  const labelClasses = highlightedSaved
+    ? 'rounded-md bg-orange-50 px-1.5 py-0.5 text-[11px] font-extrabold text-orange-950 shadow-md border-2 border-orange-500'
+    : 'rounded-md bg-white/95 px-1.5 py-0.5 text-[11px] font-bold text-slate-900 shadow border border-slate-200';
   wrapper.innerHTML = `
     <span style="transform-origin: bottom center; transition: transform 150ms;" class="block ${
-      variant === 'moving' ? 'scale-110' : 'group-hover:scale-110'
+      variant === 'moving'
+        ? 'scale-110'
+        : highlightedSaved
+          ? 'scale-125'
+          : 'group-hover:scale-110'
     }">
-      <svg width="32" height="40" viewBox="0 0 32 40" fill="none" xmlns="http://www.w3.org/2000/svg" style="filter: drop-shadow(0 2px 4px rgba(0,0,0,0.35));">
-        <path d="M16 38C16 38 4 24.5 4 14.5C4 7.87 9.37 2.5 16 2.5C22.63 2.5 28 7.87 28 14.5C28 24.5 16 38 16 38Z" fill="${color}" stroke="#FFFFFF" stroke-width="2.5"/>
+      <svg width="32" height="40" viewBox="0 0 32 40" fill="none" xmlns="http://www.w3.org/2000/svg" style="filter: drop-shadow(0 2px ${
+        highlightedSaved ? '8px rgba(234,88,12,0.5)' : '4px rgba(0,0,0,0.35)'
+      });">
+        <path d="M16 38C16 38 4 24.5 4 14.5C4 7.87 9.37 2.5 16 2.5C22.63 2.5 28 7.87 28 14.5C28 24.5 16 38 16 38Z" fill="${color}" stroke="#FFFFFF" stroke-width="${
+          highlightedSaved ? '3' : '2.5'
+        }"/>
         <circle cx="16" cy="14.5" r="5" fill="#FFFFFF"/>
       </svg>
     </span>
     ${
       variant === 'saved'
-        ? `<span style="position:absolute; top:38px; white-space:nowrap; max-width:140px; overflow:hidden; text-overflow:ellipsis;" class="rounded-md bg-white/95 px-1.5 py-0.5 text-[11px] font-bold text-slate-900 shadow border border-slate-200">${escapeHtml(label)}</span>`
+        ? `<span style="position:absolute; top:38px; white-space:nowrap; max-width:140px; overflow:hidden; text-overflow:ellipsis;" class="${labelClasses}">${escapeHtml(label)}</span>`
         : variant === 'moving'
           ? `<span style="position:absolute; top:40px; white-space:nowrap;" class="rounded-md bg-blue-600 px-1.5 py-0.5 text-[10px] font-bold text-white shadow">移動中</span>`
           : ''
@@ -156,6 +173,9 @@ export function WalkMapPage() {
 
   // Issue #2: ピン位置微調整モード
   const [movingState, setMovingState] = useState<MovingState | null>(null);
+
+  // Issue #19: 一覧テーブル選択中の訪問地点ID
+  const [selectedSpotId, setSelectedSpotId] = useState<number | null>(null);
 
   // ダイアログ状態
   const [dialogState, setDialogState] = useState<{
@@ -470,10 +490,12 @@ export function WalkMapPage() {
     spotMarkersRef.current = district.spots
       .filter((spot) => spot.id !== movingSpotId)
       .map((spot) => {
-        const el = createPinElement(spot.name, 'saved');
+        const isSelected = spot.id === selectedSpotId;
+        const el = createPinElement(spot.name, 'saved', isSelected);
         el.addEventListener('click', (e) => {
           e.stopPropagation();
           if (movingStateRef.current) return;
+          setSelectedSpotId(spot.id);
           tempMarkerRef.current?.remove();
           tempMarkerRef.current = null;
           setDialogState({
@@ -486,11 +508,13 @@ export function WalkMapPage() {
           });
         });
 
-        return new maplibregl.Marker({ element: el, anchor: 'bottom' })
+        const marker = new maplibregl.Marker({ element: el, anchor: 'bottom' })
           .setLngLat([spot.lng, spot.lat])
           .addTo(map);
+        marker.getElement().style.zIndex = isSelected ? '10' : '';
+        return marker;
       });
-  }, [district, movingState?.spot.id]);
+  }, [district, movingState?.spot.id, selectedSpotId]);
 
   // 移動モード用マーカーの管理
   useEffect(() => {
@@ -557,9 +581,22 @@ export function WalkMapPage() {
     setDistrict((prev) =>
       prev ? { ...prev, spots: prev.spots.filter((s) => s.id !== spotId) } : prev
     );
+    setSelectedSpotId((prev) => (prev === spotId ? null : prev));
     showToast('訪問地点を削除しました', 'success');
     handleCloseDialog();
   };
+
+  // Issue #19: 一覧テーブル行クリックで該当訪問地点へ地図の中心を移動
+  const handleFocusSpot = useCallback((spot: SpotItem) => {
+    setSelectedSpotId(spot.id);
+    const map = mapRef.current;
+    if (!map) return;
+    map.flyTo({
+      center: [spot.lng, spot.lat],
+      zoom: Math.max(map.getZoom(), 16),
+      essential: true,
+    });
+  }, []);
 
   // Issue #2: 編集ダイアログから位置微調整モードに入る
   const handleStartMove = (spot: SpotItem) => {
@@ -1067,6 +1104,15 @@ export function WalkMapPage() {
               ))}
             </select>
           </div>
+        )}
+
+        {/* Issue #19: 登録済み訪問地のフローティング一覧テーブル */}
+        {!movingState && (
+          <SpotListFloatTable
+            spots={district.spots}
+            selectedSpotId={selectedSpotId}
+            onSelectSpot={handleFocusSpot}
+          />
         )}
 
         {/* 右上: 現在位置 & 街区に戻るボタン */}
