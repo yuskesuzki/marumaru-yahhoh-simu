@@ -166,6 +166,14 @@ export const api = {
     return request(`/api/projects/${projectId}/load-subpolygons`, { method: 'POST' });
   },
 
+  updateProjectScope(projectId: number, scope: ProjectScope): Promise<{ project: ProjectSummary }> {
+    return request<{ project: ProjectSummary }>(`/api/projects/${projectId}/scope`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope }),
+    });
+  },
+
   reverseGeocode(lat: number, lng: number, projectId?: number): Promise<ReverseGeocodeResult> {
     const params = new URLSearchParams({
       lat: String(lat),

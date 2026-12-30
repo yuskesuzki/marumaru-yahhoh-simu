@@ -20,9 +20,11 @@ import type {
 import { buildAttachmentHeader, buildExportFeatureCollection } from '../geojson.js';
 import {
   ensureProjectDistrictsDissolved,
+  isProjectLoading,
   loadProjectDistricts,
   loadProjectMunicipalityPolygon,
   loadProjectSubpolygons,
+  reassignMunicipalitySpotsToDistricts,
   type LoaFetcher,
 } from '../loa.js';
 import { generateProjectMapPdf } from '../pdf.js';
@@ -85,9 +87,9 @@ const PROJECT_SUMMARY_SQL = `
     p.load_error,
     p.created_at,
     p.updated_at,
-    COALESCE((SELECT COUNT(*) FROM districts d WHERE d.project_id = p.id), 0) AS total_districts,
-    COALESCE((SELECT COUNT(*) FROM districts d WHERE d.project_id = p.id AND d.status = 'completed'), 0) AS completed_districts,
-    COALESCE((SELECT COUNT(*) FROM districts d WHERE d.project_id = p.id AND d.status = 'selected'), 0) AS selected_districts,
+    COALESCE((SELECT COUNT(*) FROM districts d WHERE d.project_id = p.id AND d.scope = p.scope), 0) AS total_districts,
+    COALESCE((SELECT COUNT(*) FROM districts d WHERE d.project_id = p.id AND d.scope = p.scope AND d.status = 'completed'), 0) AS completed_districts,
+    COALESCE((SELECT COUNT(*) FROM districts d WHERE d.project_id = p.id AND d.scope = p.scope AND d.status = 'selected'), 0) AS selected_districts,
     COALESCE((SELECT COUNT(*) FROM spots s WHERE s.project_id = p.id), 0) AS spot_count
   FROM projects p
 `;
@@ -202,15 +204,18 @@ export function createProjectsRoute(opts: {
     }
 
     ensureProjectDistrictsDissolved(db, id);
+    if (row.scope === 'district') {
+      reassignMunicipalitySpotsToDistricts(db, id);
+    }
 
     const districtRows = db
       .prepare(
         `SELECT id, project_id, name, full_name, loa_uri, status, geojson, center_lat, center_lng, bbox, updated_at
          FROM districts
-         WHERE project_id = ?
+         WHERE project_id = ? AND scope = ?
          ORDER BY name COLLATE NOCASE ASC`
       )
-      .all(id) as unknown as Array<{
+      .all(id, row.scope) as unknown as Array<{
       id: number;
       project_id: number;
       name: string;
@@ -239,21 +244,24 @@ export function createProjectsRoute(opts: {
       lng: number;
     }>;
 
+    const allPins: SpotPin[] = spotRows.map((s) => ({
+      id: s.id,
+      districtId: s.district_id,
+      name: s.name,
+      lat: s.lat,
+      lng: s.lng,
+    }));
+
     const spotsByDistrict = new Map<number, SpotPin[]>();
-    for (const s of spotRows) {
-      const list = spotsByDistrict.get(s.district_id) ?? [];
-      list.push({
-        id: s.id,
-        districtId: s.district_id,
-        name: s.name,
-        lat: s.lat,
-        lng: s.lng,
-      });
-      spotsByDistrict.set(s.district_id, list);
+    for (const pin of allPins) {
+      const list = spotsByDistrict.get(pin.districtId) ?? [];
+      list.push(pin);
+      spotsByDistrict.set(pin.districtId, list);
     }
 
     const districts: DistrictSummary[] = districtRows.map((d) => {
-      const pins = spotsByDistrict.get(d.id) ?? [];
+      // 市区町村単位モードではプロジェクト内の全訪問地点を統合表示する
+      const pins = row.scope === 'municipality' ? allPins : (spotsByDistrict.get(d.id) ?? []);
       return {
         id: d.id,
         projectId: d.project_id,
@@ -287,9 +295,9 @@ export function createProjectsRoute(opts: {
     }
 
     const project = db
-      .prepare('SELECT id, name, prefecture, municipality FROM projects WHERE id = ?')
+      .prepare('SELECT id, name, prefecture, municipality, scope FROM projects WHERE id = ?')
       .get(id) as
-      | { id: number; name: string; prefecture: string; municipality: string }
+      | { id: number; name: string; prefecture: string; municipality: string; scope: ProjectScope }
       | undefined;
 
     if (!project) {
@@ -300,10 +308,10 @@ export function createProjectsRoute(opts: {
       .prepare(
         `SELECT id, project_id, name, full_name, loa_uri, status, geojson, center_lat, center_lng, updated_at
          FROM districts
-         WHERE project_id = ?
+         WHERE project_id = ? AND scope = ?
          ORDER BY name COLLATE NOCASE ASC`
       )
-      .all(id) as unknown as Array<{
+      .all(id, project.scope) as unknown as Array<{
       id: number;
       project_id: number;
       name: string;
@@ -368,12 +376,13 @@ export function createProjectsRoute(opts: {
 
     const subRows = db
       .prepare(
-        `SELECT id, district_id, project_id, name, full_name, loa_uri, geojson, center_lat, center_lng
-         FROM district_subpolygons
-         WHERE project_id = ?
-         ORDER BY full_name COLLATE NOCASE ASC`
+        `SELECT ds.id, ds.district_id, ds.project_id, ds.name, ds.full_name, ds.loa_uri, ds.geojson, ds.center_lat, ds.center_lng
+         FROM district_subpolygons ds
+         INNER JOIN districts d ON d.id = ds.district_id
+         WHERE ds.project_id = ? AND d.scope = ?
+         ORDER BY ds.full_name COLLATE NOCASE ASC`
       )
-      .all(id) as unknown as Array<{
+      .all(id, project.scope) as unknown as Array<{
       id: number;
       district_id: number;
       project_id: number;
@@ -453,8 +462,8 @@ export function createProjectsRoute(opts: {
     }
 
     const project = db
-      .prepare('SELECT id, name FROM projects WHERE id = ?')
-      .get(id) as { id: number; name: string } | undefined;
+      .prepare('SELECT id, name, scope FROM projects WHERE id = ?')
+      .get(id) as { id: number; name: string; scope: ProjectScope } | undefined;
     if (!project) {
       return c.json({ error: 'プロジェクトが見つかりません。' }, 404);
     }
@@ -479,10 +488,10 @@ export function createProjectsRoute(opts: {
       .prepare(
         `SELECT id, name, status, geojson, center_lat, center_lng, bbox
          FROM districts
-         WHERE project_id = ?
+         WHERE project_id = ? AND scope = ?
          ORDER BY name COLLATE NOCASE ASC`
       )
-      .all(id) as unknown as Array<{
+      .all(id, project.scope) as unknown as Array<{
       id: number;
       name: string;
       status: DistrictStatus;
@@ -542,6 +551,89 @@ export function createProjectsRoute(opts: {
     return c.json({ started: true, projectId: project.id }, 202);
   });
 
+  // プロジェクト作成モード切替（街区単位 ⇔ 市区町村単位、登録済み地物データは維持）
+  app.patch('/:id/scope', async (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) {
+      return c.json({ error: '無効なプロジェクトIDです。' }, 400);
+    }
+
+    const body = (await c.req.json().catch(() => null)) as { scope?: unknown } | null;
+    const nextScope = body?.scope;
+    if (nextScope !== 'district' && nextScope !== 'municipality') {
+      return c.json({ error: 'scope は "district" または "municipality" を指定してください。' }, 400);
+    }
+
+    const project = db
+      .prepare('SELECT id, name, municipality, loa_uri, scope, load_status FROM projects WHERE id = ?')
+      .get(id) as
+      | {
+          id: number;
+          name: string;
+          municipality: string;
+          loa_uri: string;
+          scope: ProjectScope;
+          load_status: ProjectLoadStatus;
+        }
+      | undefined;
+
+    if (!project) {
+      return c.json({ error: 'プロジェクトが見つかりません。' }, 404);
+    }
+
+    if (project.load_status === 'loading' || isProjectLoading(id)) {
+      return c.json({ error: 'データ取得中はモードを切り替えられません。完了後にお試しください。' }, 409);
+    }
+
+    if (project.scope === nextScope) {
+      const currentRow = db
+        .prepare(`${PROJECT_SUMMARY_SQL} WHERE p.id = ?`)
+        .get(id) as unknown as ProjectRow;
+      return c.json({ project: mapProjectSummary(currentRow) });
+    }
+
+    const targetCountRow = db
+      .prepare('SELECT COUNT(*) AS cnt FROM districts WHERE project_id = ? AND scope = ?')
+      .get(id, nextScope) as { cnt: number };
+
+    if (Number(targetCountRow.cnt) > 0) {
+      db.prepare(
+        `UPDATE projects
+         SET scope = ?, load_status = 'ready', load_error = NULL, updated_at = datetime('now')
+         WHERE id = ?`
+      ).run(nextScope, id);
+
+      if (nextScope === 'district') {
+        reassignMunicipalitySpotsToDistricts(db, id);
+      }
+    } else {
+      db.prepare(
+        `UPDATE projects
+         SET scope = ?, load_status = 'loading', load_total = 0, load_done = 0, load_error = NULL, updated_at = datetime('now')
+         WHERE id = ?`
+      ).run(nextScope, id);
+
+      if (nextScope === 'municipality') {
+        void loadProjectMunicipalityPolygon(
+          db,
+          project.id,
+          project.loa_uri,
+          project.municipality,
+          project.name,
+          loaFetcher
+        );
+      } else {
+        void loadProjectDistricts(db, project.id, project.loa_uri, project.name, loaFetcher);
+      }
+    }
+
+    const updatedRow = db
+      .prepare(`${PROJECT_SUMMARY_SQL} WHERE p.id = ?`)
+      .get(id) as unknown as ProjectRow;
+
+    return c.json({ project: mapProjectSummary(updatedRow) });
+  });
+
   // 街区データ再取得
   app.post('/:id/reload', (c) => {
     const id = Number(c.req.param('id'));
@@ -590,7 +682,9 @@ export function createProjectsRoute(opts: {
       return c.json({ error: '無効なプロジェクトIDです。' }, 400);
     }
 
-    const project = db.prepare('SELECT id FROM projects WHERE id = ?').get(id) as { id: number } | undefined;
+    const project = db
+      .prepare('SELECT id, scope FROM projects WHERE id = ?')
+      .get(id) as { id: number; scope: ProjectScope } | undefined;
     if (!project) {
       return c.json({ error: 'プロジェクトが見つかりません。' }, 404);
     }
@@ -620,9 +714,9 @@ export function createProjectsRoute(opts: {
       .prepare(
         `UPDATE districts
          SET status = 'unvisited', updated_at = datetime('now')
-         WHERE project_id = ? AND status != 'unvisited'`
+         WHERE project_id = ? AND scope = ? AND status != 'unvisited'`
       )
-      .run(id);
+      .run(id, project.scope);
 
     db.prepare(`UPDATE projects SET updated_at = datetime('now') WHERE id = ?`).run(id);
 

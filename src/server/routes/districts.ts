@@ -34,6 +34,7 @@ export function createDistrictsRoute(db: DatabaseSync, loaFetcher?: LoaFetcher) 
         `SELECT
           d.id,
           d.project_id,
+          d.scope AS district_scope,
           p.name AS project_name,
           p.scope AS project_scope,
           p.prefecture,
@@ -55,6 +56,7 @@ export function createDistrictsRoute(db: DatabaseSync, loaFetcher?: LoaFetcher) 
       | {
           id: number;
           project_id: number;
+          district_scope: ProjectScope;
           project_name: string;
           project_scope: ProjectScope;
           prefecture: string;
@@ -75,14 +77,28 @@ export function createDistrictsRoute(db: DatabaseSync, loaFetcher?: LoaFetcher) 
       return c.json({ error: '街区が見つかりません。' }, 404);
     }
 
-    const spotRows = db
-      .prepare(
-        `SELECT id, district_id, project_id, name, address, phone, url, comment, lat, lng, created_at, updated_at
-         FROM spots
-         WHERE district_id = ?
-         ORDER BY id ASC`
-      )
-      .all(id) as unknown as Array<{
+    const districtScope: ProjectScope =
+      row.district_scope === 'municipality' ? 'municipality' : 'district';
+
+    const spotRows = (
+      districtScope === 'municipality'
+        ? db
+            .prepare(
+              `SELECT id, district_id, project_id, name, address, phone, url, comment, lat, lng, created_at, updated_at
+               FROM spots
+               WHERE project_id = ?
+               ORDER BY id ASC`
+            )
+            .all(row.project_id)
+        : db
+            .prepare(
+              `SELECT id, district_id, project_id, name, address, phone, url, comment, lat, lng, created_at, updated_at
+               FROM spots
+               WHERE district_id = ?
+               ORDER BY id ASC`
+            )
+            .all(id)
+    ) as unknown as Array<{
       id: number;
       district_id: number;
       project_id: number;
@@ -97,15 +113,27 @@ export function createDistrictsRoute(db: DatabaseSync, loaFetcher?: LoaFetcher) 
       updated_at: string;
     }>;
 
-    const photoRows = db
-      .prepare(
-        `SELECT sp.id, sp.spot_id, sp.filename, sp.original_name, sp.mime_type, sp.created_at
-         FROM spot_photos sp
-         INNER JOIN spots s ON s.id = sp.spot_id
-         WHERE s.district_id = ?
-         ORDER BY sp.id ASC`
-      )
-      .all(id) as unknown as Array<{
+    const photoRows = (
+      districtScope === 'municipality'
+        ? db
+            .prepare(
+              `SELECT sp.id, sp.spot_id, sp.filename, sp.original_name, sp.mime_type, sp.created_at
+               FROM spot_photos sp
+               INNER JOIN spots s ON s.id = sp.spot_id
+               WHERE s.project_id = ?
+               ORDER BY sp.id ASC`
+            )
+            .all(row.project_id)
+        : db
+            .prepare(
+              `SELECT sp.id, sp.spot_id, sp.filename, sp.original_name, sp.mime_type, sp.created_at
+               FROM spot_photos sp
+               INNER JOIN spots s ON s.id = sp.spot_id
+               WHERE s.district_id = ?
+               ORDER BY sp.id ASC`
+            )
+            .all(id)
+    ) as unknown as Array<{
       id: number;
       spot_id: number;
       filename: string;
@@ -172,10 +200,10 @@ export function createDistrictsRoute(db: DatabaseSync, loaFetcher?: LoaFetcher) 
       .prepare(
         `SELECT name, geojson, bbox
          FROM districts
-         WHERE project_id = ? AND id != ?
+         WHERE project_id = ? AND scope = ? AND id != ?
          ORDER BY name COLLATE NOCASE ASC`
       )
-      .all(row.project_id, row.id) as unknown as Array<{
+      .all(row.project_id, districtScope, row.id) as unknown as Array<{
       name: string;
       geojson: string;
       bbox: string;
@@ -231,6 +259,7 @@ export function createDistrictsRoute(db: DatabaseSync, loaFetcher?: LoaFetcher) 
         `SELECT
           d.id,
           d.project_id,
+          d.scope AS district_scope,
           p.name AS project_name,
           p.prefecture,
           p.municipality,
@@ -250,6 +279,7 @@ export function createDistrictsRoute(db: DatabaseSync, loaFetcher?: LoaFetcher) 
       | {
           id: number;
           project_id: number;
+          district_scope: ProjectScope;
           project_name: string;
           prefecture: string;
           municipality: string;
@@ -268,14 +298,28 @@ export function createDistrictsRoute(db: DatabaseSync, loaFetcher?: LoaFetcher) 
       return c.json({ error: '街区が見つかりません。' }, 404);
     }
 
-    const spotRows = db
-      .prepare(
-        `SELECT id, district_id, project_id, name, address, phone, url, comment, lat, lng, created_at, updated_at
-         FROM spots
-         WHERE district_id = ?
-         ORDER BY id ASC`
-      )
-      .all(id) as unknown as Array<{
+    const exportDistrictScope: ProjectScope =
+      row.district_scope === 'municipality' ? 'municipality' : 'district';
+
+    const spotRows = (
+      exportDistrictScope === 'municipality'
+        ? db
+            .prepare(
+              `SELECT id, district_id, project_id, name, address, phone, url, comment, lat, lng, created_at, updated_at
+               FROM spots
+               WHERE project_id = ?
+               ORDER BY id ASC`
+            )
+            .all(row.project_id)
+        : db
+            .prepare(
+              `SELECT id, district_id, project_id, name, address, phone, url, comment, lat, lng, created_at, updated_at
+               FROM spots
+               WHERE district_id = ?
+               ORDER BY id ASC`
+            )
+            .all(id)
+    ) as unknown as Array<{
       id: number;
       district_id: number;
       project_id: number;
@@ -290,15 +334,27 @@ export function createDistrictsRoute(db: DatabaseSync, loaFetcher?: LoaFetcher) 
       updated_at: string;
     }>;
 
-    const photoRows = db
-      .prepare(
-        `SELECT sp.spot_id, sp.filename
-         FROM spot_photos sp
-         INNER JOIN spots s ON s.id = sp.spot_id
-         WHERE s.district_id = ?
-         ORDER BY sp.id ASC`
-      )
-      .all(id) as unknown as Array<{ spot_id: number; filename: string }>;
+    const photoRows = (
+      exportDistrictScope === 'municipality'
+        ? db
+            .prepare(
+              `SELECT sp.spot_id, sp.filename
+               FROM spot_photos sp
+               INNER JOIN spots s ON s.id = sp.spot_id
+               WHERE s.project_id = ?
+               ORDER BY sp.id ASC`
+            )
+            .all(row.project_id)
+        : db
+            .prepare(
+              `SELECT sp.spot_id, sp.filename
+               FROM spot_photos sp
+               INNER JOIN spots s ON s.id = sp.spot_id
+               WHERE s.district_id = ?
+               ORDER BY sp.id ASC`
+            )
+            .all(id)
+    ) as unknown as Array<{ spot_id: number; filename: string }>;
 
     const photoFilesBySpot = new Map<number, string[]>();
     for (const p of photoRows) {

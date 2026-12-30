@@ -3,8 +3,21 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { Hono } from 'hono';
-import type { DistrictStatus, SpotItem, SpotPhoto } from '../../shared/types.js';
+import type { DistrictStatus, ProjectScope, SpotItem, SpotPhoto } from '../../shared/types.js';
 import { removePhotoFiles } from './projects.js';
+
+function isSpotDistrictCompleted(
+  db: DatabaseSync,
+  spot: { project_id: number; district_status: DistrictStatus; project_scope: ProjectScope }
+): boolean {
+  if (spot.project_scope === 'municipality') {
+    const muniDistrict = db
+      .prepare("SELECT status FROM districts WHERE project_id = ? AND scope = 'municipality' LIMIT 1")
+      .get(spot.project_id) as { status: DistrictStatus } | undefined;
+    return muniDistrict?.status === 'completed';
+  }
+  return spot.district_status === 'completed';
+}
 
 const MAX_PHOTO_BYTES = 10 * 1024 * 1024; // 10MB
 const MAX_PHOTOS_PER_REQUEST = 10;
@@ -240,20 +253,27 @@ export function createSpotsRoute(db: DatabaseSync, uploadsDir: string) {
 
     const existing = db
       .prepare(
-        `SELECT s.id, s.district_id, s.project_id, d.status AS district_status
+        `SELECT s.id, s.district_id, s.project_id, d.status AS district_status, p.scope AS project_scope
          FROM spots s
          INNER JOIN districts d ON d.id = s.district_id
+         INNER JOIN projects p ON p.id = s.project_id
          WHERE s.id = ?`
       )
       .get(spotId) as
-      | { id: number; district_id: number; project_id: number; district_status: DistrictStatus }
+      | {
+          id: number;
+          district_id: number;
+          project_id: number;
+          district_status: DistrictStatus;
+          project_scope: ProjectScope;
+        }
       | undefined;
 
     if (!existing) {
       return c.json({ error: '訪問地点が見つかりません。' }, 404);
     }
 
-    if (existing.district_status === 'completed') {
+    if (isSpotDistrictCompleted(db, existing)) {
       return c.json(
         { error: 'ロケ完了済みの街区では訪問地点を編集できません。「ロケ再開」を押してから操作してください。' },
         400
@@ -354,20 +374,21 @@ export function createSpotsRoute(db: DatabaseSync, uploadsDir: string) {
 
     const existing = db
       .prepare(
-        `SELECT s.id, s.project_id, d.status AS district_status
+        `SELECT s.id, s.project_id, d.status AS district_status, p.scope AS project_scope
          FROM spots s
          INNER JOIN districts d ON d.id = s.district_id
+         INNER JOIN projects p ON p.id = s.project_id
          WHERE s.id = ?`
       )
       .get(spotId) as
-      | { id: number; project_id: number; district_status: DistrictStatus }
+      | { id: number; project_id: number; district_status: DistrictStatus; project_scope: ProjectScope }
       | undefined;
 
     if (!existing) {
       return c.json({ error: '訪問地点が見つかりません。' }, 404);
     }
 
-    if (existing.district_status === 'completed') {
+    if (isSpotDistrictCompleted(db, existing)) {
       return c.json(
         { error: 'ロケ完了済みの街区ではピンの位置を変更できません。「ロケ再開」を押してから操作してください。' },
         400
@@ -399,20 +420,21 @@ export function createSpotsRoute(db: DatabaseSync, uploadsDir: string) {
 
     const existing = db
       .prepare(
-        `SELECT s.id, s.project_id, d.status AS district_status
+        `SELECT s.id, s.project_id, d.status AS district_status, p.scope AS project_scope
          FROM spots s
          INNER JOIN districts d ON d.id = s.district_id
+         INNER JOIN projects p ON p.id = s.project_id
          WHERE s.id = ?`
       )
       .get(spotId) as
-      | { id: number; project_id: number; district_status: DistrictStatus }
+      | { id: number; project_id: number; district_status: DistrictStatus; project_scope: ProjectScope }
       | undefined;
 
     if (!existing) {
       return c.json({ error: '訪問地点が見つかりません。' }, 404);
     }
 
-    if (existing.district_status === 'completed') {
+    if (isSpotDistrictCompleted(db, existing)) {
       return c.json(
         { error: 'ロケ完了済みの街区では訪問地点を削除できません。「ロケ再開」を押してから操作してください。' },
         400

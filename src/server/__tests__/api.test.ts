@@ -999,4 +999,145 @@ describe('◯◯ヤッホー API 統合テスト', () => {
     expect(rgAsahi.source).toBe('polygon');
     expect(rgAsahi.address).toBe('千葉県柏市旭町');
   });
+
+  it('既存プロジェクトでの街区単位 ⇔ 市区町村単位モード切替とデータ維持 (#17)', async () => {
+    // 1. 街区単位でプロジェクト作成
+    const createRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ loaUri: TEST_MUNICIPALITIES[0].loaUri, scope: 'district' }),
+    });
+    const project = ((await createRes.json()) as { project: ProjectSummary }).project;
+    const loadedDist = await waitForProjectReady(app, project.id);
+    const akebono = loadedDist.districts.find((d) => d.name === 'あけぼの')!;
+    const asahi = loadedDist.districts.find((d) => d.name === '旭町')!;
+
+    // あけぼのを selected にし、写真付き訪問地点を1件登録
+    await app.request(`/api/districts/${akebono.id}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'selected' }),
+    });
+    const fd1 = new FormData();
+    fd1.append('name', 'あけぼの喫茶');
+    fd1.append('lat', '35.865');
+    fd1.append('lng', '139.965');
+    fd1.append('photos', new File([Buffer.from('img-1')], 'kissa.jpg', { type: 'image/jpeg' }));
+    const s1Res = await app.request(`/api/districts/${akebono.id}/spots`, { method: 'POST', body: fd1 });
+    expect(s1Res.status).toBe(201);
+
+    // 2. 市区町村単位モードへ切替
+    const sw1 = await app.request(`/api/projects/${project.id}/scope`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'municipality' }),
+    });
+    expect(sw1.status).toBe(200);
+    const loadedMuni = await waitForProjectReady(app, project.id);
+    expect(loadedMuni.scope).toBe('municipality');
+    expect(loadedMuni.districts).toHaveLength(1);
+    expect(loadedMuni.districts[0].spotCount).toBe(1);
+    expect(loadedMuni.districts[0].spots[0].name).toBe('あけぼの喫茶');
+
+    // 街歩き地図でも写真付き訪問地点がそのまま見える
+    const muniDetail = (await (
+      await app.request(`/api/districts/${loadedMuni.districts[0].id}`)
+    ).json()) as DistrictDetail;
+    expect(muniDetail.spots).toHaveLength(1);
+    expect(muniDetail.spots[0].photos).toHaveLength(1);
+
+    // 市区町村単位モードで「旭町」座標に2件目の訪問地点を追加
+    const fd2 = new FormData();
+    fd2.append('name', '旭町パン屋');
+    fd2.append('lat', '35.855');
+    fd2.append('lng', '139.955');
+    const s2Res = await app.request(`/api/districts/${loadedMuni.districts[0].id}/spots`, {
+      method: 'POST',
+      body: fd2,
+    });
+    expect(s2Res.status).toBe(201);
+
+    // 3. 再び街区単位モードへ戻す -> あけぼのの selected と1件目維持、2件目が旭町へ自動再紐づけ
+    const sw2 = await app.request(`/api/projects/${project.id}/scope`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'district' }),
+    });
+    expect(sw2.status).toBe(200);
+    const sw2Body = (await sw2.json()) as { project: ProjectSummary };
+    expect(sw2Body.project.loadStatus).toBe('ready');
+
+    const backDist = (await (await app.request(`/api/projects/${project.id}`)).json()) as ProjectDetail;
+    expect(backDist.scope).toBe('district');
+    expect(backDist.spotCount).toBe(2);
+    const backAkebono = backDist.districts.find((d) => d.id === akebono.id)!;
+    const backAsahi = backDist.districts.find((d) => d.id === asahi.id)!;
+    expect(backAkebono.status).toBe('selected');
+    expect(backAkebono.spots.map((s) => s.name)).toEqual(['あけぼの喫茶']);
+    expect(backAsahi.spots.map((s) => s.name)).toEqual(['旭町パン屋']);
+
+    // 4. もう一度市区町村単位モードへ切替 -> キャッシュ済で即 ready & 2件とも維持
+    const sw3 = await app.request(`/api/projects/${project.id}/scope`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'municipality' }),
+    });
+    expect(sw3.status).toBe(200);
+    const sw3Body = (await sw3.json()) as { project: ProjectSummary };
+    expect(sw3Body.project.loadStatus).toBe('ready');
+    expect(sw3Body.project.spotCount).toBe(2);
+  });
+
+  it('旧スキーマの districts.scope なし DB から自動マイグレーションする (#17)', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'yahhoh-mig17-'));
+    const legacyPath = path.join(tmpDir, 'legacy17.db');
+    try {
+      const legacy = new DatabaseSync(legacyPath);
+      legacy.exec(`
+        CREATE TABLE projects (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL,
+          prefecture TEXT NOT NULL,
+          municipality TEXT NOT NULL,
+          loa_uri TEXT NOT NULL UNIQUE,
+          scope TEXT NOT NULL DEFAULT 'district',
+          load_status TEXT NOT NULL DEFAULT 'ready',
+          load_total INTEGER NOT NULL DEFAULT 0,
+          load_done INTEGER NOT NULL DEFAULT 0,
+          load_error TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE TABLE districts (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          project_id INTEGER NOT NULL,
+          name TEXT NOT NULL,
+          full_name TEXT NOT NULL,
+          loa_uri TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'unvisited',
+          geojson TEXT NOT NULL,
+          center_lat REAL NOT NULL,
+          center_lng REAL NOT NULL,
+          bbox TEXT NOT NULL,
+          subpolygons_loaded INTEGER NOT NULL DEFAULT 0,
+          dissolved INTEGER NOT NULL DEFAULT 1,
+          updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+          UNIQUE(project_id, loa_uri)
+        );
+        INSERT INTO projects (id, name, prefecture, municipality, loa_uri, scope, load_status)
+        VALUES (1, '千葉県柏市', '千葉県', '柏市', 'https://uedayou.net/loa/千葉県柏市', 'municipality', 'ready');
+        INSERT INTO districts (id, project_id, name, full_name, loa_uri, status, geojson, center_lat, center_lng, bbox)
+        VALUES (1, 1, '柏市', '千葉県柏市', 'https://uedayou.net/loa/千葉県柏市', 'unvisited', '{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,1],[0,0]]]}', 0.5, 0.5, '[0,0,1,1]');
+      `);
+      legacy.close();
+      const migrated = createDatabase(legacyPath);
+      const dRow = migrated.raw.prepare('SELECT scope FROM districts WHERE id = 1').get() as {
+        scope: string;
+      };
+      expect(dRow.scope).toBe('municipality');
+      migrated.close();
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

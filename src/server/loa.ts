@@ -7,6 +7,7 @@ import type {
   ProjectScope,
 } from '../shared/types.js';
 import { dissolveGeometry } from './dissolve.js';
+import { pointInBBox, pointInGeometry } from './geo-utils.js';
 
 const LOA_BASE_URL = 'https://uedayou.net/loa/';
 const HAS_PART_KEY = 'http://purl.org/dc/terms/hasPart';
@@ -355,11 +356,12 @@ export async function loadProjectDistricts(
   `);
 
   const upsertDistrictStmt = db.prepare(`
-    INSERT INTO districts (project_id, name, full_name, loa_uri, status, geojson, center_lat, center_lng, bbox, dissolved, updated_at)
-    VALUES (?, ?, ?, ?, 'unvisited', ?, ?, ?, ?, 1, datetime('now'))
+    INSERT INTO districts (project_id, name, full_name, loa_uri, scope, status, geojson, center_lat, center_lng, bbox, dissolved, updated_at)
+    VALUES (?, ?, ?, ?, 'district', 'unvisited', ?, ?, ?, ?, 1, datetime('now'))
     ON CONFLICT(project_id, loa_uri) DO UPDATE SET
       name = excluded.name,
       full_name = excluded.full_name,
+      scope = 'district',
       geojson = excluded.geojson,
       center_lat = excluded.center_lat,
       center_lng = excluded.center_lng,
@@ -499,6 +501,7 @@ export async function loadProjectDistricts(
         projectId
       );
     } else {
+      reassignMunicipalitySpotsToDistricts(db, projectId);
       updateProjectProgress.run('ready', townUris.length, done, null, projectId);
     }
   } catch (err) {
@@ -643,11 +646,12 @@ export async function loadProjectMunicipalityPolygon(
     const { bbox, centerLat, centerLng } = computeBBoxAndCenter(dissolvedGeometry);
     db.prepare(`
       INSERT INTO districts
-        (project_id, name, full_name, loa_uri, status, geojson, center_lat, center_lng, bbox, dissolved, subpolygons_loaded, updated_at)
-      VALUES (?, ?, ?, ?, 'unvisited', ?, ?, ?, ?, 1, 0, datetime('now'))
+        (project_id, name, full_name, loa_uri, scope, status, geojson, center_lat, center_lng, bbox, dissolved, subpolygons_loaded, updated_at)
+      VALUES (?, ?, ?, ?, 'municipality', 'unvisited', ?, ?, ?, ?, 1, 0, datetime('now'))
       ON CONFLICT(project_id, loa_uri) DO UPDATE SET
         name = excluded.name,
         full_name = excluded.full_name,
+        scope = 'municipality',
         geojson = excluded.geojson,
         center_lat = excluded.center_lat,
         center_lng = excluded.center_lng,
@@ -1322,4 +1326,84 @@ export function ensureProjectDistrictsDissolved(db: DatabaseSync, projectId: num
   }
 
   return rows.length;
+}
+
+/**
+ * 市区町村単位モードで登録された訪問地点（district.scope = 'municipality' に紐づく spots）を、
+ * 座標から該当街区（scope = 'district'）へ自動再紐づけする。
+ * どの街区にも含まれない場合は重心距離が最小の最寄り街区へ紐づける。
+ */
+export function reassignMunicipalitySpotsToDistricts(
+  db: DatabaseSync,
+  projectId: number
+): number {
+  const orphanSpots = db
+    .prepare(
+      `SELECT s.id, s.lat, s.lng
+       FROM spots s
+       INNER JOIN districts d ON d.id = s.district_id
+       WHERE s.project_id = ? AND d.scope = 'municipality'`
+    )
+    .all(projectId) as unknown as Array<{ id: number; lat: number; lng: number }>;
+
+  if (orphanSpots.length === 0) return 0;
+
+  const districtRows = db
+    .prepare(
+      `SELECT id, geojson, bbox, center_lat, center_lng
+       FROM districts
+       WHERE project_id = ? AND scope = 'district'`
+    )
+    .all(projectId) as unknown as Array<{
+    id: number;
+    geojson: string;
+    bbox: string;
+    center_lat: number;
+    center_lng: number;
+  }>;
+
+  if (districtRows.length === 0) return 0;
+
+  const parsedDistricts = districtRows.map((row) => ({
+    id: row.id,
+    geometry: JSON.parse(row.geojson) as GeoJsonGeometry,
+    bbox: JSON.parse(row.bbox) as BBox,
+    centerLat: row.center_lat,
+    centerLng: row.center_lng,
+  }));
+
+  const updateSpot = db.prepare('UPDATE spots SET district_id = ? WHERE id = ?');
+  let reassigned = 0;
+
+  for (const spot of orphanSpots) {
+    let targetId: number | null = null;
+
+    for (const d of parsedDistricts) {
+      if (pointInBBox(spot.lng, spot.lat, d.bbox) && pointInGeometry(spot.lng, spot.lat, d.geometry)) {
+        targetId = d.id;
+        break;
+      }
+    }
+
+    if (targetId === null) {
+      let bestDistSq = Infinity;
+      const cosLat = Math.max(0.2, Math.cos((spot.lat * Math.PI) / 180));
+      for (const d of parsedDistricts) {
+        const dx = (d.centerLng - spot.lng) * cosLat;
+        const dy = d.centerLat - spot.lat;
+        const distSq = dx * dx + dy * dy;
+        if (distSq < bestDistSq) {
+          bestDistSq = distSq;
+          targetId = d.id;
+        }
+      }
+    }
+
+    if (targetId !== null) {
+      updateSpot.run(targetId, spot.id);
+      reassigned++;
+    }
+  }
+
+  return reassigned;
 }

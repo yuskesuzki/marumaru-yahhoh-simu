@@ -3,6 +3,7 @@ import { useNavigate, useParams } from 'react-router-dom';
 import {
   AlertCircle,
   ArrowLeft,
+  ArrowLeftRight,
   Crosshair,
   Download,
   Flag,
@@ -22,6 +23,7 @@ import type {
   DistrictSummary,
   PdfExportOptions,
   ProjectDetail,
+  ProjectScope,
 } from '../../shared/types';
 import { api } from '../api/client';
 import { DistrictSvgMap } from '../components/DistrictSvgMap';
@@ -44,6 +46,8 @@ export function DistrictMapPage() {
   const [lotteryOpen, setLotteryOpen] = useState(false);
   const [resetOpen, setResetOpen] = useState(false);
   const [pdfDialogOpen, setPdfDialogOpen] = useState(false);
+  const [scopeConfirmOpen, setScopeConfirmOpen] = useState(false);
+  const [switchingScope, setSwitchingScope] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerSearch, setDrawerSearch] = useState('');
   const [drawerFilter, setDrawerFilter] = useState<FilterStatus>('all');
@@ -196,6 +200,31 @@ export function DistrictMapPage() {
     setFocusTarget((prev) => ({ id: district.id, seq: (prev?.seq ?? 0) + 1 }));
   };
 
+  // Issue #17: 街区単位 ⇔ 市区町村単位モードの切替（登録済み地物データは維持）
+  const handleConfirmSwitchScope = async () => {
+    if (!project || switchingScope) return;
+    const nextScope: ProjectScope =
+      project.scope === 'municipality' ? 'district' : 'municipality';
+    setSwitchingScope(true);
+    try {
+      await api.updateProjectScope(project.id, nextScope);
+      setScopeConfirmOpen(false);
+      setLastSelectedId(null);
+      setFocusTarget(null);
+      showToast(
+        nextScope === 'municipality'
+          ? '「市区町村単位」モードに切り替えました'
+          : '「街区単位」モードに切り替えました',
+        'success'
+      );
+      await fetchProject(true);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'モード切替に失敗しました', 'error');
+    } finally {
+      setSwitchingScope(false);
+    }
+  };
+
   const filteredDistricts = useMemo(() => {
     if (!project) return [];
     const q = drawerSearch.trim().toLowerCase();
@@ -331,6 +360,17 @@ export function DistrictMapPage() {
               >
                 <Printer className="h-4 w-4" />
                 <span>PDF<span className="hidden sm:inline">印刷</span></span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setScopeConfirmOpen(true)}
+                className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3 text-xs font-bold text-blue-700 transition hover:bg-blue-100 sm:px-3.5 sm:text-sm"
+                title="街区単位と市区町村単位を切り替え（登録済みデータは維持）"
+              >
+                <ArrowLeftRight className="h-4 w-4" />
+                <span>
+                  {project.scope === 'municipality' ? '街区単位へ' : '市区町村単位へ'}
+                </span>
               </button>
             </div>
 
@@ -577,6 +617,62 @@ export function DistrictMapPage() {
         onClose={() => setPdfDialogOpen(false)}
         onExport={handleExportPdf}
       />
+
+      {/* モード切替確認ダイアログ（Issue #17） */}
+      {scopeConfirmOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-md rounded-2xl bg-white p-5 shadow-2xl">
+            <div className="flex items-center gap-2 text-blue-700">
+              <ArrowLeftRight className="h-5 w-5" />
+              <h2 className="text-base font-bold text-slate-900">
+                「{project.scope === 'municipality' ? '街区単位' : '市区町村単位'}」モードへ切替
+              </h2>
+            </div>
+            <p className="mt-2.5 text-sm leading-relaxed text-slate-600">
+              <strong>{project.name}</strong> を
+              <strong>
+                {project.scope === 'municipality' ? '街区単位（町名ごと）' : '市区町村単位（1エリア）'}
+              </strong>
+              モードに切り替えますか？
+            </p>
+            <p className="mt-2 rounded-xl border border-blue-100 bg-blue-50 px-3 py-2 text-xs text-blue-900">
+              登録済みの訪問地点・写真や各モードのロケ状態はそのまま維持されます。
+              {project.scope === 'municipality'
+                ? ' 市区町村モードで追加した訪問地点も、座標から該当街区へ自動で紐づけられます。'
+                : ' 街区モードで登録した訪問地点も、すべて市区町村モードに統合表示されます。'}
+            </p>
+            <div className="mt-5 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setScopeConfirmOpen(false)}
+                disabled={switchingScope}
+                className="h-10 rounded-xl border border-slate-300 bg-white px-4 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              >
+                キャンセル
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmSwitchScope}
+                disabled={switchingScope}
+                className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-blue-600 px-4 text-sm font-bold text-white shadow-sm hover:bg-blue-700 disabled:opacity-60"
+              >
+                {switchingScope ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    切替中...
+                  </>
+                ) : (
+                  '切り替える'
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

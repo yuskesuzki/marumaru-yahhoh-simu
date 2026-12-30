@@ -45,6 +45,7 @@ export function createDatabase(dbPath: string): AppDatabase {
       center_lat REAL NOT NULL,
       center_lng REAL NOT NULL,
       bbox TEXT NOT NULL,
+      scope TEXT NOT NULL DEFAULT 'district',
       subpolygons_loaded INTEGER NOT NULL DEFAULT 0,
       dissolved INTEGER NOT NULL DEFAULT 0,
       updated_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -155,7 +156,7 @@ export function createDatabase(dbPath: string): AppDatabase {
     db.exec("ALTER TABLE spots ADD COLUMN url TEXT NOT NULL DEFAULT '';");
   }
 
-  // 既存DB向けマイグレーション: districts テーブルに subpolygons_loaded / dissolved カラムを追加
+  // 既存DB向けマイグレーション: districts テーブルに subpolygons_loaded / dissolved / scope カラムを追加
   const districtColumns = db.prepare('PRAGMA table_info(districts)').all() as unknown as Array<{ name: string }>;
   const existingDistrictCols = new Set(districtColumns.map((col) => col.name));
   if (!existingDistrictCols.has('subpolygons_loaded')) {
@@ -164,6 +165,20 @@ export function createDatabase(dbPath: string): AppDatabase {
   if (!existingDistrictCols.has('dissolved')) {
     db.exec('ALTER TABLE districts ADD COLUMN dissolved INTEGER NOT NULL DEFAULT 0;');
   }
+  if (!existingDistrictCols.has('scope')) {
+    db.exec("ALTER TABLE districts ADD COLUMN scope TEXT NOT NULL DEFAULT 'district';");
+    db.exec(`
+      UPDATE districts
+      SET scope = 'municipality'
+      WHERE EXISTS (
+        SELECT 1 FROM projects p
+        WHERE p.id = districts.project_id
+          AND p.scope = 'municipality'
+          AND p.loa_uri = districts.loa_uri
+      );
+    `);
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_districts_project_scope ON districts(project_id, scope);');
 
   return {
     raw: db,

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Minus, Plus, RotateCcw } from 'lucide-react';
 import type { DistrictStatus, DistrictSummary } from '../../shared/types';
 import {
@@ -43,6 +43,11 @@ interface ViewBox {
   h: number;
 }
 
+interface ViewportSize {
+  w: number;
+  h: number;
+}
+
 interface LabelRect {
   x1: number;
   y1: number;
@@ -82,6 +87,18 @@ function fitBoxToViewport(
   }
 }
 
+/**
+ * preserveAspectRatio="xMidYMid meet" と厳密に一致する SVG ワールド座標 <-> スクリーン px 変換係数
+ */
+function getRenderMetrics(vb: ViewBox, vp: ViewportSize) {
+  const scaleX = vp.w / Math.max(vb.w, 1e-6);
+  const scaleY = vp.h / Math.max(vb.h, 1e-6);
+  const ppu = Math.min(scaleX, scaleY);
+  const offsetX = (vp.w - vb.w * ppu) / 2;
+  const offsetY = (vp.h - vb.h * ppu) / 2;
+  return { ppu, offsetX, offsetY };
+}
+
 export function DistrictSvgMap({
   districts,
   onDistrictClick,
@@ -90,7 +107,8 @@ export function DistrictSvgMap({
   focusRequestSeq,
 }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
-  const [viewport, setViewport] = useState<{ w: number; h: number }>({ w: 800, h: 600 });
+  // 仮サイズで初期 viewBox を計算してアスペクト比ズレを起こさないよう null から開始し useLayoutEffect で同期測定
+  const [viewport, setViewport] = useState<ViewportSize | null>(null);
   const [viewBox, setViewBox] = useState<ViewBox>({ x: 0, y: 0, w: 1000, h: 1000 });
   const [hoveredId, setHoveredId] = useState<number | null>(null);
   const [isDragging, setIsDragging] = useState(false);
@@ -111,15 +129,25 @@ export function DistrictSvgMap({
   } | null>(null);
   const suppressClickRef = useRef(false);
   const lastFittedKeyRef = useRef<string>('');
+  const prevViewportRef = useRef<ViewportSize | null>(null);
 
-  // コンテナの実サイズを監視（ResizeObserver）
-  useEffect(() => {
+  // コンテナの実サイズを初回ペイント前に同期測定し、以降リサイズも追従
+  useLayoutEffect(() => {
     const el = containerRef.current;
     if (!el) return;
     const updateSize = () => {
       const rect = el.getBoundingClientRect();
       if (rect.width > 0 && rect.height > 0) {
-        setViewport({ w: rect.width, h: rect.height });
+        setViewport((prev) => {
+          if (
+            prev &&
+            Math.abs(prev.w - rect.width) < 0.5 &&
+            Math.abs(prev.h - rect.height) < 0.5
+          ) {
+            return prev;
+          }
+          return { w: rect.width, h: rect.height };
+        });
       }
     };
     updateSize();
@@ -175,29 +203,56 @@ export function DistrictSvgMap({
     return { projection, items, initialTarget };
   }, [districts, highlightedDistrictId]);
 
-  const initialViewBox = useMemo(() => {
-    if (!mapData) return { x: 0, y: 0, w: 1000, h: 1000 };
-    return fitBoxToViewport(mapData.initialTarget, viewport.w, viewport.h);
-  }, [mapData, viewport.w, viewport.h]);
+  // 街区データ識別キー（件数・プロジェクトID・先頭街区ID）
+  const mapKey = `${districts.length}:${districts[0]?.projectId ?? 0}:${districts[0]?.id ?? 0}`;
 
-  // 街区データが変わった初回に初期 viewBox をセット
-  useEffect(() => {
-    if (!mapData) return;
-    const key = `${districts.length}:${districts[0]?.projectId ?? 0}`;
-    if (lastFittedKeyRef.current !== key) {
-      lastFittedKeyRef.current = key;
+  // 初回フィット（必ず実測 viewport が確定してから）＆ リサイズ時のアスペクト比追従
+  useLayoutEffect(() => {
+    if (!mapData || !viewport) return;
+
+    if (lastFittedKeyRef.current !== mapKey) {
+      lastFittedKeyRef.current = mapKey;
+      prevViewportRef.current = viewport;
       setViewBox(fitBoxToViewport(mapData.initialTarget, viewport.w, viewport.h));
+      return;
     }
-  }, [mapData, districts, viewport.w, viewport.h]);
 
-  // 1 SVG 単位あたり何 CSS px か（高解像度逆スケール係数）
-  const pxPerUnit = viewport.w / Math.max(viewBox.w, 1e-6);
-  const basePxPerUnit = viewport.w / Math.max(initialViewBox.w, 1e-6);
+    const prevVp = prevViewportRef.current;
+    if (prevVp && (Math.abs(prevVp.w - viewport.w) >= 0.5 || Math.abs(prevVp.h - viewport.h) >= 0.5)) {
+      prevViewportRef.current = viewport;
+      // 現在の表示中心とスケールを保ったまま新しいアスペクト比へ合わせる
+      setViewBox((prev) => {
+        const { ppu } = getRenderMetrics(prev, prevVp);
+        const cx = prev.x + prev.w / 2;
+        const cy = prev.y + prev.h / 2;
+        const nextW = viewport.w / Math.max(ppu, 1e-6);
+        const nextH = viewport.h / Math.max(ppu, 1e-6);
+        return {
+          x: cx - nextW / 2,
+          y: cy - nextH / 2,
+          w: nextW,
+          h: nextH,
+        };
+      });
+    }
+  }, [mapData, viewport, mapKey]);
+
+  const initialViewBox = useMemo(() => {
+    if (!mapData || !viewport) return { x: 0, y: 0, w: 1000, h: 1000 };
+    return fitBoxToViewport(mapData.initialTarget, viewport.w, viewport.h);
+  }, [mapData, viewport]);
+
+  const effectiveViewport = viewport ?? { w: 800, h: 600 };
+  const { ppu: pxPerUnit, offsetX: renderOffsetX, offsetY: renderOffsetY } = getRenderMetrics(
+    viewBox,
+    effectiveViewport
+  );
+  const { ppu: basePxPerUnit } = getRenderMetrics(initialViewBox, effectiveViewport);
   const currentZoom = Math.max(0.1, pxPerUnit / Math.max(basePxPerUnit, 1e-6));
 
   // 指定した街区の bbox へフォーカス（街区一覧ドロワーから呼び出し）
   useEffect(() => {
-    if (!mapData || !focusDistrictId) return;
+    if (!mapData || !viewport || !focusDistrictId) return;
     const found = mapData.items.find((i) => i.district.id === focusDistrictId);
     if (!found) return;
     const spanW = Math.max(found.maxX - found.minX, 6);
@@ -216,7 +271,7 @@ export function DistrictSvgMap({
     );
     setViewBox(nextBox);
     setHoveredId(focusDistrictId);
-  }, [focusDistrictId, focusRequestSeq, mapData, viewport.w, viewport.h]);
+  }, [focusDistrictId, focusRequestSeq, mapData, viewport]);
 
   const zoomAt = useCallback(
     (factor: number, clientX?: number, clientY?: number) => {
@@ -236,7 +291,7 @@ export function DistrictSvgMap({
         const anchorX = prev.x + prev.w * relX;
         const anchorY = prev.y + prev.h * relY;
         const nextW = Math.min(maxW, Math.max(minW, prev.w / factor));
-        const nextH = nextW * (prev.h / Math.max(prev.w, 1e-6));
+        const nextH = nextW * (rect.height / Math.max(rect.width, 1));
         return {
           x: anchorX - nextW * relX,
           y: anchorY - nextH * relY,
@@ -345,8 +400,9 @@ export function DistrictSvgMap({
       }
       if (dragStartRef.current.moved) {
         const startVb = dragStartRef.current.startVb;
-        const dxWorld = (dxPx / Math.max(rect.width, 1)) * startVb.w;
-        const dyWorld = (dyPx / Math.max(rect.height, 1)) * startVb.h;
+        const { ppu } = getRenderMetrics(startVb, { w: rect.width, h: rect.height });
+        const dxWorld = dxPx / Math.max(ppu, 1e-6);
+        const dyWorld = dyPx / Math.max(ppu, 1e-6);
         setViewBox({
           x: startVb.x - dxWorld,
           y: startVb.y - dyWorld,
@@ -377,32 +433,31 @@ export function DistrictSvgMap({
   };
 
   const handleResetView = () => {
-    if (!mapData) return;
+    if (!mapData || !viewport) return;
     setViewBox(fitBoxToViewport(mapData.initialTarget, viewport.w, viewport.h));
   };
 
-  // 画面内カリング＋優先度付き衝突回避ラベル計算（スクリーン px 基準で常にクッキリ）
+  // 画面内カリング＋優先度付き衝突回避ラベル計算（実際の描画スケール ppu/offset 基準で厳密計算）
   const visibleLabels = useMemo(() => {
-    if (!mapData) return [];
+    if (!mapData || !viewport) return [];
     const vb = viewBox;
-    const ppu = viewport.w / Math.max(vb.w, 1e-6);
+    const ppu = pxPerUnit;
 
     const candidates = mapData.items
       .filter((item) => {
-        // viewBox 外（マージン付き）はスキップ
-        const padX = vb.w * 0.08;
-        const padY = vb.h * 0.08;
+        const sMinX = (item.minX - vb.x) * ppu + renderOffsetX;
+        const sMaxX = (item.maxX - vb.x) * ppu + renderOffsetX;
+        const sMinY = (item.minY - vb.y) * ppu + renderOffsetY;
+        const sMaxY = (item.maxY - vb.y) * ppu + renderOffsetY;
         if (
-          item.maxX < vb.x - padX ||
-          item.minX > vb.x + vb.w + padX ||
-          item.maxY < vb.y - padY ||
-          item.minY > vb.y + vb.h + padY
+          sMaxX < -40 ||
+          sMinX > viewport.w + 40 ||
+          sMaxY < -40 ||
+          sMinY > viewport.h + 40
         ) {
           return false;
         }
-        const screenW = (item.maxX - item.minX) * ppu;
-        const screenH = (item.maxY - item.minY) * ppu;
-        const screenMax = Math.max(screenW, screenH);
+        const screenMax = Math.max(sMaxX - sMinX, sMaxY - sMinY);
         if (labelMode === 'all') return true;
         return (
           screenMax >= 15 ||
@@ -437,8 +492,8 @@ export function DistrictSvgMap({
     }> = [];
 
     for (const item of candidates) {
-      const sx = (item.cx - vb.x) * ppu;
-      const sy = (item.cy - vb.y) * ppu;
+      const sx = (item.cx - vb.x) * ppu + renderOffsetX;
+      const sy = (item.cy - vb.y) * ppu + renderOffsetY;
       if (sx < -40 || sx > viewport.w + 40 || sy < -20 || sy > viewport.h + 20) continue;
 
       const screenMax = Math.max((item.maxX - item.minX) * ppu, (item.maxY - item.minY) * ppu);
@@ -447,7 +502,6 @@ export function DistrictSvgMap({
         item.district.id === highlightedDistrictId ||
         item.district.status !== 'unvisited';
 
-      // スクリーン上で見やすいサイズ（通常 10.5〜13.5px、強調 11.5〜14.5px）
       const fontSizePx = isSpecial
         ? Math.min(14.5, Math.max(11.5, screenMax * 0.17))
         : Math.min(13.5, Math.max(10.5, screenMax * 0.16));
@@ -457,7 +511,6 @@ export function DistrictSvgMap({
           ? item.district.name.slice(0, 11) + '…'
           : item.district.name;
 
-      // 日本語文字幅を実描画に近づけて過剰な間引きを防止
       let estWidthPx = 0;
       for (const ch of labelText) {
         estWidthPx += ch.charCodeAt(0) > 127 ? fontSizePx * 0.92 : fontSizePx * 0.56;
@@ -471,7 +524,6 @@ export function DistrictSvgMap({
         y2: sy + halfH,
       };
 
-      // 「自動」モードでは衝突時にスキップ（「全て」モード・ホバー・ハイライトは常に表示）
       if (
         labelMode === 'auto' &&
         item.district.id !== hoveredId &&
@@ -495,7 +547,7 @@ export function DistrictSvgMap({
     }
 
     return result;
-  }, [mapData, viewBox, viewport.w, viewport.h, hoveredId, highlightedDistrictId, labelMode]);
+  }, [mapData, viewBox, viewport, pxPerUnit, renderOffsetX, renderOffsetY, hoveredId, highlightedDistrictId, labelMode]);
 
   if (!mapData) {
     return (
@@ -506,8 +558,8 @@ export function DistrictSvgMap({
   }
 
   const { items } = mapData;
-  const invUnit = 1 / Math.max(pxPerUnit, 1e-6); // スクリーン 1px 相当の SVG 単位
-  const pinUnitScale = invUnit * 1.0; // ズームに関わらず一定の見やすいピンサイズ
+  const invUnit = 1 / Math.max(pxPerUnit, 1e-6);
+  const pinUnitScale = invUnit * 1.0;
   const hoveredItem = hoveredId !== null ? items.find((i) => i.district.id === hoveredId) : null;
 
   return (
@@ -528,83 +580,84 @@ export function DistrictSvgMap({
         backgroundSize: '20px 20px',
       }}
     >
-      {/* CSS transform: scale() を使わず viewBox 自体を更新することで常に高解像度ベクター描画 */}
-      <svg
-        viewBox={`${viewBox.x} ${viewBox.y} ${viewBox.w} ${viewBox.h}`}
-        className="block h-full w-full"
-        shapeRendering="geometricPrecision"
-      >
-        {/* 街区ポリゴン層 */}
-        <g>
-          {items.map(({ district, pathD }) => {
-            const style = STATUS_STYLE[district.status];
-            const isHovered = hoveredId === district.id;
-            const isHighlighted = highlightedDistrictId === district.id;
-            const strokePx = isHighlighted ? 3 : isHovered ? 2.2 : 1;
-            return (
-              <path
-                key={district.id}
-                d={pathD}
-                fill={isHovered ? style.hoverFill : style.fill}
-                stroke={isHighlighted ? '#f59e0b' : style.stroke}
-                strokeWidth={strokePx * invUnit}
-                strokeLinejoin="round"
-                fillRule="evenodd"
-                className="cursor-pointer transition-colors duration-100"
-                onMouseEnter={() => setHoveredId(district.id)}
-                onMouseLeave={() => setHoveredId((prev) => (prev === district.id ? null : prev))}
-                onClick={() => handleDistrictSelect(district)}
-              >
-                <title>{district.name}</title>
-              </path>
-            );
-          })}
-        </g>
-
-        {/* 街区名ラベル層（画面内カリング＆衝突回避済み） */}
-        <g className="pointer-events-none">
-          {visibleLabels.map((label) => (
-            <text
-              key={`label-${label.id}`}
-              x={label.cx}
-              y={label.cy}
-              textAnchor="middle"
-              dominantBaseline="central"
-              fontSize={label.fontSizeUnit}
-              fontWeight={label.status === 'unvisited' && !label.isHovered ? 600 : 700}
-              fill={label.status === 'unvisited' ? '#1e293b' : '#ffffff'}
-              stroke={label.status === 'unvisited' ? '#ffffff' : '#0f172a'}
-              strokeWidth={label.strokeUnit}
-              strokeLinejoin="round"
-              style={{ paintOrder: 'stroke fill' }}
-            >
-              {label.name}
-            </text>
-          ))}
-        </g>
-
-        {/* 訪問地点ピン層 */}
-        <g className="pointer-events-none">
-          {items.map(({ district, pins }) =>
-            pins.map((pin) => (
-              <g
-                key={`pin-${pin.id}`}
-                transform={`translate(${pin.x}, ${pin.y}) scale(${pinUnitScale})`}
-              >
-                <title>{`${district.name}: ${pin.name}`}</title>
-                <ellipse cx="0" cy="0" rx="5" ry="2.2" fill="rgba(15,23,42,0.28)" />
+      {viewport && (
+        <svg
+          viewBox={`${viewBox.x} ${viewBox.y} ${viewBox.w} ${viewBox.h}`}
+          className="block h-full w-full"
+          shapeRendering="geometricPrecision"
+        >
+          {/* 街区ポリゴン層 */}
+          <g>
+            {items.map(({ district, pathD }) => {
+              const style = STATUS_STYLE[district.status];
+              const isHovered = hoveredId === district.id;
+              const isHighlighted = highlightedDistrictId === district.id;
+              const strokePx = isHighlighted ? 3 : isHovered ? 2.2 : 1;
+              return (
                 <path
-                  d="M0,0 C-5,-7 -10,-12 -10,-18 A10,10 0 1,1 10,-18 C10,-12 5,-7 0,0 Z"
-                  fill="#f97316"
-                  stroke="#ffffff"
-                  strokeWidth="2.2"
-                />
-                <circle cx="0" cy="-18" r="3.6" fill="#ffffff" />
-              </g>
-            ))
-          )}
-        </g>
-      </svg>
+                  key={district.id}
+                  d={pathD}
+                  fill={isHovered ? style.hoverFill : style.fill}
+                  stroke={isHighlighted ? '#f59e0b' : style.stroke}
+                  strokeWidth={strokePx * invUnit}
+                  strokeLinejoin="round"
+                  fillRule="evenodd"
+                  className="cursor-pointer transition-colors duration-100"
+                  onMouseEnter={() => setHoveredId(district.id)}
+                  onMouseLeave={() => setHoveredId((prev) => (prev === district.id ? null : prev))}
+                  onClick={() => handleDistrictSelect(district)}
+                >
+                  <title>{district.name}</title>
+                </path>
+              );
+            })}
+          </g>
+
+          {/* 街区名ラベル層（画面内カリング＆衝突回避済み） */}
+          <g className="pointer-events-none">
+            {visibleLabels.map((label) => (
+              <text
+                key={`label-${label.id}`}
+                x={label.cx}
+                y={label.cy}
+                textAnchor="middle"
+                dominantBaseline="central"
+                fontSize={label.fontSizeUnit}
+                fontWeight={label.status === 'unvisited' && !label.isHovered ? 600 : 700}
+                fill={label.status === 'unvisited' ? '#1e293b' : '#ffffff'}
+                stroke={label.status === 'unvisited' ? '#ffffff' : '#0f172a'}
+                strokeWidth={label.strokeUnit}
+                strokeLinejoin="round"
+                style={{ paintOrder: 'stroke fill' }}
+              >
+                {label.name}
+              </text>
+            ))}
+          </g>
+
+          {/* 訪問地点ピン層 */}
+          <g className="pointer-events-none">
+            {items.map(({ district, pins }) =>
+              pins.map((pin) => (
+                <g
+                  key={`pin-${pin.id}`}
+                  transform={`translate(${pin.x}, ${pin.y}) scale(${pinUnitScale})`}
+                >
+                  <title>{`${district.name}: ${pin.name}`}</title>
+                  <ellipse cx="0" cy="0" rx="5" ry="2.2" fill="rgba(15,23,42,0.28)" />
+                  <path
+                    d="M0,0 C-5,-7 -10,-12 -10,-18 A10,10 0 1,1 10,-18 C10,-12 5,-7 0,0 Z"
+                    fill="#f97316"
+                    stroke="#ffffff"
+                    strokeWidth="2.2"
+                  />
+                  <circle cx="0" cy="-18" r="3.6" fill="#ffffff" />
+                </g>
+              ))
+            )}
+          </g>
+        </svg>
+      )}
 
       {/* ホバー中の街区情報チップ（PC向け） */}
       {hoveredItem && (
