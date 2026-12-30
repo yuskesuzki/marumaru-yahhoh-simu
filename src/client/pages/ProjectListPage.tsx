@@ -1,19 +1,95 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
+  AlertCircle,
   ChevronRight,
   Compass,
   Download,
+  Filter,
   Loader2,
   MapPin,
   Plus,
+  Tag,
   Trash2,
-  AlertCircle,
+  X,
 } from 'lucide-react';
 import type { MunicipalityMaster, ProjectScope, ProjectSummary } from '../../shared/types';
 import { api } from '../api/client';
 import { MunicipalityAutocomplete } from '../components/MunicipalityAutocomplete';
+import {
+  MAX_TAG_LENGTH,
+  MAX_TAGS_PER_PROJECT,
+  ProjectTagsDialog,
+} from '../components/ProjectTagsDialog';
 import { useToast } from '../components/Toast';
+
+const PREFECTURE_ORDER = [
+  '北海道',
+  '青森県',
+  '岩手県',
+  '宮城県',
+  '秋田県',
+  '山形県',
+  '福島県',
+  '茨城県',
+  '栃木県',
+  '群馬県',
+  '埼玉県',
+  '千葉県',
+  '東京都',
+  '神奈川県',
+  '新潟県',
+  '富山県',
+  '石川県',
+  '福井県',
+  '山梨県',
+  '長野県',
+  '岐阜県',
+  '静岡県',
+  '愛知県',
+  '三重県',
+  '滋賀県',
+  '京都府',
+  '大阪府',
+  '兵庫県',
+  '奈良県',
+  '和歌山県',
+  '鳥取県',
+  '島根県',
+  '岡山県',
+  '広島県',
+  '山口県',
+  '徳島県',
+  '香川県',
+  '愛媛県',
+  '高知県',
+  '福岡県',
+  '佐賀県',
+  '長崎県',
+  '熊本県',
+  '大分県',
+  '宮崎県',
+  '鹿児島県',
+  '沖縄県',
+];
+
+const PREFECTURE_INDEX = new Map(PREFECTURE_ORDER.map((name, idx) => [name, idx]));
+
+function tryAppendTag(
+  raw: string,
+  current: string[]
+): { ok: true; next: string[] } | { ok: false; message: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, next: current };
+  if (Array.from(trimmed).length > MAX_TAG_LENGTH) {
+    return { ok: false, message: `タグは1つあたり${MAX_TAG_LENGTH}文字以内で入力してください。` };
+  }
+  if (current.includes(trimmed)) return { ok: true, next: current };
+  if (current.length >= MAX_TAGS_PER_PROJECT) {
+    return { ok: false, message: `タグは1プロジェクトあたり最大${MAX_TAGS_PER_PROJECT}個まで設定できます。` };
+  }
+  return { ok: true, next: [...current, trimmed] };
+}
 
 export function ProjectListPage() {
   const navigate = useNavigate();
@@ -21,12 +97,19 @@ export function ProjectListPage() {
 
   const [selectedMuni, setSelectedMuni] = useState<MunicipalityMaster | null>(null);
   const [scope, setScope] = useState<ProjectScope>('district');
+  const [createTags, setCreateTags] = useState<string[]>([]);
+  const [createTagInput, setCreateTagInput] = useState('');
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [creating, setCreating] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<ProjectSummary | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [exportingId, setExportingId] = useState<number | null>(null);
+  const [editingTagsProject, setEditingTagsProject] = useState<ProjectSummary | null>(null);
+
+  // Issue #20 / #21: 都道府県・タグによる絞り込み
+  const [selectedPrefecture, setSelectedPrefecture] = useState<string>('');
+  const [selectedTags, setSelectedTags] = useState<string[]>([]);
 
   const loadProjects = useCallback(async (silent = false) => {
     try {
@@ -55,6 +138,89 @@ export function ProjectListPage() {
     return () => window.clearInterval(timer);
   }, [projects, loadProjects]);
 
+  const prefectureOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const p of projects) {
+      counts.set(p.prefecture, (counts.get(p.prefecture) ?? 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .sort(([a], [b]) => {
+        const ia = PREFECTURE_INDEX.get(a) ?? 999;
+        const ib = PREFECTURE_INDEX.get(b) ?? 999;
+        if (ia !== ib) return ia - ib;
+        return a.localeCompare(b, 'ja');
+      })
+      .map(([name, count]) => ({ name, count }));
+  }, [projects]);
+
+  const tagOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const p of projects) {
+      for (const t of p.tags) {
+        counts.set(t, (counts.get(t) ?? 0) + 1);
+      }
+    }
+    return Array.from(counts.entries())
+      .sort(([a], [b]) => a.localeCompare(b, 'ja'))
+      .map(([tag, count]) => ({ tag, count }));
+  }, [projects]);
+
+  const allTags = useMemo(() => tagOptions.map((o) => o.tag), [tagOptions]);
+
+  const createTagSuggestions = useMemo(() => {
+    const currentSet = new Set(createTags);
+    return allTags.filter((t) => !currentSet.has(t));
+  }, [allTags, createTags]);
+
+  // 削除やタグ編集で選択中の都道府県・タグが存在しなくなったら自動解除
+  useEffect(() => {
+    if (selectedPrefecture && !prefectureOptions.some((o) => o.name === selectedPrefecture)) {
+      setSelectedPrefecture('');
+    }
+  }, [selectedPrefecture, prefectureOptions]);
+
+  useEffect(() => {
+    if (selectedTags.length === 0) return;
+    const valid = new Set(allTags);
+    const next = selectedTags.filter((t) => valid.has(t));
+    if (next.length !== selectedTags.length) {
+      setSelectedTags(next);
+    }
+  }, [selectedTags, allTags]);
+
+  const filteredProjects = useMemo(() => {
+    return projects.filter((p) => {
+      if (selectedPrefecture && p.prefecture !== selectedPrefecture) return false;
+      if (selectedTags.length > 0 && !selectedTags.every((tag) => p.tags.includes(tag))) {
+        return false;
+      }
+      return true;
+    });
+  }, [projects, selectedPrefecture, selectedTags]);
+
+  const hasActiveFilter = selectedPrefecture !== '' || selectedTags.length > 0;
+
+  const handleToggleFilterTag = (tag: string) => {
+    setSelectedTags((prev) =>
+      prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag]
+    );
+  };
+
+  const handleClearFilters = () => {
+    setSelectedPrefecture('');
+    setSelectedTags([]);
+  };
+
+  const handleAddCreateTag = (raw: string) => {
+    const res = tryAppendTag(raw, createTags);
+    if (!res.ok) {
+      showToast(res.message, 'info');
+      return;
+    }
+    setCreateTags(res.next);
+    setCreateTagInput('');
+  };
+
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedMuni || creating) {
@@ -64,12 +230,20 @@ export function ProjectListPage() {
       return;
     }
 
+    const pendingTags = tryAppendTag(createTagInput, createTags);
+    if (!pendingTags.ok) {
+      showToast(pendingTags.message, 'info');
+      return;
+    }
+
     setCreating(true);
     try {
-      const result = await api.createProject(selectedMuni.loaUri, scope);
+      const result = await api.createProject(selectedMuni.loaUri, scope, pendingTags.next);
       if (result.ok) {
         setProjects((prev) => [result.project, ...prev]);
         setSelectedMuni(null);
+        setCreateTags([]);
+        setCreateTagInput('');
         showToast(`「${result.project.name}」のプロジェクトを作成しました`, 'success');
       } else {
         showToast(result.message, 'info');
@@ -82,6 +256,12 @@ export function ProjectListPage() {
     } finally {
       setCreating(false);
     }
+  };
+
+  const handleSaveProjectTags = async (projectId: number, tags: string[]) => {
+    const res = await api.updateProjectTags(projectId, tags);
+    setProjects((prev) => prev.map((p) => (p.id === projectId ? res.project : p)));
+    showToast(`「${res.project.name}」のタグを更新しました`, 'success');
   };
 
   const handleDeleteConfirm = async () => {
@@ -193,6 +373,76 @@ export function ProjectListPage() {
                   : '市区町村全体1ポリゴンで作成し、街歩き地図で街区境界・町名を表示します。'}
               </span>
             </div>
+
+            {/* Issue #21: 作成時のタグ設定（任意） */}
+            <div className="space-y-2">
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                <span className="shrink-0 text-xs font-bold text-slate-600">タグ（任意）:</span>
+                <div className="flex flex-1 items-center gap-2">
+                  <div className="relative flex-1 sm:max-w-xs">
+                    <Tag className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                    <input
+                      type="text"
+                      value={createTagInput}
+                      disabled={creating}
+                      onChange={(e) => setCreateTagInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                          e.preventDefault();
+                          handleAddCreateTag(createTagInput);
+                        }
+                      }}
+                      placeholder="例: 東葛, 日帰り"
+                      aria-label="プロジェクトに付けるタグを入力"
+                      className="h-9 w-full rounded-xl border border-slate-200 bg-slate-50 pl-8 pr-3 text-xs text-slate-900 outline-none focus:border-violet-500 focus:bg-white focus:ring-2 focus:ring-violet-500/20 disabled:opacity-60"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleAddCreateTag(createTagInput)}
+                    disabled={creating || !createTagInput.trim()}
+                    className="inline-flex h-9 shrink-0 items-center gap-1 rounded-xl border border-violet-200 bg-violet-50 px-3 text-xs font-bold text-violet-700 transition hover:bg-violet-100 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    追加
+                  </button>
+                </div>
+              </div>
+
+              {(createTags.length > 0 || createTagSuggestions.length > 0) && (
+                <div className="flex flex-wrap items-center gap-1.5 sm:pl-[78px]">
+                  {createTags.map((tag) => (
+                    <span
+                      key={tag}
+                      className="inline-flex items-center gap-1 rounded-full border border-violet-200 bg-violet-50 px-2.5 py-0.5 text-[11px] font-bold text-violet-700"
+                    >
+                      <span>#{tag}</span>
+                      <button
+                        type="button"
+                        onClick={() => setCreateTags((prev) => prev.filter((t) => t !== tag))}
+                        disabled={creating}
+                        className="rounded-full p-0.5 text-violet-500 hover:bg-violet-200/70 hover:text-violet-900"
+                        aria-label={`タグ「${tag}」を外す`}
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </span>
+                  ))}
+                  {createTagSuggestions.map((tag) => (
+                    <button
+                      key={`suggest-${tag}`}
+                      type="button"
+                      onClick={() => handleAddCreateTag(tag)}
+                      disabled={creating}
+                      className="inline-flex items-center gap-0.5 rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-600 transition hover:border-violet-300 hover:bg-violet-50 hover:text-violet-700 disabled:opacity-50"
+                    >
+                      <Plus className="h-3 w-3" />
+                      {tag}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
           </form>
           <p className="mt-2.5 text-xs text-slate-500">
             ※ 政令指定都市は「区」単位で選択できます（例: 千葉県千葉市中央区、北海道札幌市中央区）
@@ -206,9 +456,100 @@ export function ProjectListPage() {
               作成したプロジェクト一覧
             </h2>
             <span className="rounded-full bg-slate-200/80 px-2.5 py-0.5 text-xs font-bold text-slate-700">
-              {projects.length} 件
+              {hasActiveFilter
+                ? `${filteredProjects.length} / ${projects.length} 件`
+                : `${projects.length} 件`}
             </span>
           </div>
+
+          {/* Issue #20 / #21: 都道府県・タグフィルターバー */}
+          {!loading && projects.length > 0 && (
+            <div className="mb-3 space-y-2.5 rounded-2xl border border-slate-200 bg-white p-3 shadow-sm sm:p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1 text-xs font-bold text-slate-600">
+                    <Filter className="h-3.5 w-3.5 text-slate-500" />
+                    都道府県:
+                  </span>
+                  <select
+                    value={selectedPrefecture}
+                    onChange={(e) => setSelectedPrefecture(e.target.value)}
+                    aria-label="都道府県で絞り込み"
+                    className="h-9 rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs font-bold text-slate-800 outline-none transition focus:border-orange-500 focus:bg-white focus:ring-2 focus:ring-orange-500/20"
+                  >
+                    <option value="">すべての都道府県 ({projects.length})</option>
+                    {prefectureOptions.map((opt) => (
+                      <option key={opt.name} value={opt.name}>
+                        {opt.name} ({opt.count})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {hasActiveFilter && (
+                  <button
+                    type="button"
+                    onClick={handleClearFilters}
+                    className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs font-bold text-slate-600 transition hover:bg-slate-100 hover:text-slate-900"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                    フィルターを解除
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-100 pt-2.5">
+                <span className="mr-0.5 inline-flex items-center gap-1 text-xs font-bold text-slate-600">
+                  <Tag className="h-3.5 w-3.5 text-violet-500" />
+                  タグ:
+                </span>
+                {tagOptions.length === 0 ? (
+                  <span className="text-[11px] text-slate-400">
+                    まだタグがありません（各カードのタグボタンまたは新規作成から設定できます）
+                  </span>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedTags([])}
+                      className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold transition ${
+                        selectedTags.length === 0
+                          ? 'bg-violet-600 text-white shadow-sm'
+                          : 'border border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                      }`}
+                    >
+                      すべて
+                    </button>
+                    {tagOptions.map(({ tag, count }) => {
+                      const active = selectedTags.includes(tag);
+                      return (
+                        <button
+                          key={tag}
+                          type="button"
+                          onClick={() => handleToggleFilterTag(tag)}
+                          aria-pressed={active}
+                          className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-bold transition ${
+                            active
+                              ? 'bg-violet-600 text-white shadow-sm'
+                              : 'border border-violet-200 bg-violet-50 text-violet-700 hover:bg-violet-100'
+                          }`}
+                        >
+                          <span>#{tag}</span>
+                          <span
+                            className={`rounded-full px-1 text-[10px] ${
+                              active ? 'bg-white/25 text-white' : 'bg-white/80 text-violet-600'
+                            }`}
+                          >
+                            {count}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </>
+                )}
+              </div>
+            </div>
+          )}
 
           {loading ? (
             <div className="flex items-center justify-center rounded-2xl border border-slate-200 bg-white py-14 text-sm text-slate-500">
@@ -225,9 +566,24 @@ export function ProjectListPage() {
                 上の入力欄から市区町村を選んで「プロジェクト作成」を押してください。
               </p>
             </div>
+          ) : filteredProjects.length === 0 ? (
+            <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-300 bg-white px-6 py-12 text-center">
+              <Filter className="mb-2.5 h-8 w-8 text-slate-300" />
+              <p className="text-sm font-bold text-slate-700">
+                条件に一致するプロジェクトがありません
+              </p>
+              <button
+                type="button"
+                onClick={handleClearFilters}
+                className="mt-3 inline-flex h-9 items-center gap-1 rounded-xl border border-slate-300 bg-white px-3.5 text-xs font-bold text-slate-700 transition hover:bg-slate-50"
+              >
+                <X className="h-3.5 w-3.5" />
+                フィルターを解除
+              </button>
+            </div>
           ) : (
             <ul className="space-y-3">
-              {projects.map((project) => {
+              {filteredProjects.map((project) => {
                 const progressPct =
                   project.totalDistricts > 0
                     ? Math.round((project.completedDistricts / project.totalDistricts) * 100)
@@ -264,6 +620,14 @@ export function ProjectListPage() {
                           >
                             {project.scope === 'municipality' ? '市区町村単位' : '街区単位'}
                           </span>
+                          {project.tags.map((tag) => (
+                            <span
+                              key={tag}
+                              className="rounded-full border border-violet-200 bg-violet-50 px-2 py-0.5 text-[10px] font-bold text-violet-700"
+                            >
+                              #{tag}
+                            </span>
+                          ))}
                         </div>
                         <ChevronRight className="h-5 w-5 text-slate-400 transition group-hover:translate-x-0.5 group-hover:text-orange-500" />
                       </div>
@@ -352,6 +716,16 @@ export function ProjectListPage() {
 
                     <button
                       type="button"
+                      onClick={() => setEditingTagsProject(project)}
+                      className="flex w-12 shrink-0 items-center justify-center border-l border-slate-100 text-slate-400 transition hover:bg-violet-50 hover:text-violet-600"
+                      aria-label={`${project.name} のタグを編集`}
+                      title="タグを編集"
+                    >
+                      <Tag className="h-4 w-4" />
+                    </button>
+
+                    <button
+                      type="button"
                       onClick={() => setDeleteTarget(project)}
                       className="flex w-12 shrink-0 items-center justify-center border-l border-slate-100 text-slate-400 transition hover:bg-red-50 hover:text-red-600"
                       aria-label={`${project.name} を削除`}
@@ -366,6 +740,14 @@ export function ProjectListPage() {
           )}
         </section>
       </main>
+
+      {/* プロジェクトタグ編集ダイアログ（Issue #21） */}
+      <ProjectTagsDialog
+        project={editingTagsProject}
+        allTags={allTags}
+        onClose={() => setEditingTagsProject(null)}
+        onSave={handleSaveProjectTags}
+      />
 
       {/* プロジェクト削除確認ダイアログ */}
       {deleteTarget && (

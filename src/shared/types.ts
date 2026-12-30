@@ -74,6 +74,7 @@ export interface ProjectSummary {
   selectedDistricts: number;
   unvisitedDistricts: number;
   spotCount: number;
+  tags: string[];
   createdAt: string;
   updatedAt: string;
 }

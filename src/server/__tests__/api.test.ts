@@ -1140,4 +1140,138 @@ describe('◯◯ヤッホー API 統合テスト', () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('プロジェクトのタグ作成・更新・正規化・バリデーション・削除時カスケード (#21)', async () => {
+    // 作成時にトリム・空文字除外・重複排除が適用される
+    const createRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        loaUri: TEST_MUNICIPALITIES[0].loaUri,
+        tags: [' 東葛 ', '', '日帰り', '東葛', 'グルメ'],
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = ((await createRes.json()) as { project: ProjectSummary }).project;
+    expect(created.tags).toEqual(['東葛', '日帰り', 'グルメ']);
+
+    // 一覧・詳細の両方に tags が含まれる
+    const listRes = await app.request('/api/projects');
+    const listBody = (await listRes.json()) as { items: ProjectSummary[] };
+    expect(listBody.items[0].tags).toEqual(['東葛', '日帰り', 'グルメ']);
+
+    const detailRes = await app.request(`/api/projects/${created.id}`);
+    const detail = (await detailRes.json()) as ProjectDetail;
+    expect(detail.tags).toEqual(['東葛', '日帰り', 'グルメ']);
+
+    // PATCH /api/projects/:id/tags で更新
+    const updRes = await app.request(`/api/projects/${created.id}/tags`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tags: ['再訪したい', ' 日帰り '] }),
+    });
+    expect(updRes.status).toBe(200);
+    const updBody = (await updRes.json()) as { project: ProjectSummary };
+    expect(updBody.project.tags).toEqual(['再訪したい', '日帰り']);
+
+    // バリデーションエラー (非配列 / 30文字超過 / 21個)
+    const badType = await app.request(`/api/projects/${created.id}/tags`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tags: '東葛' }),
+    });
+    expect(badType.status).toBe(400);
+
+    const tooLong = await app.request(`/api/projects/${created.id}/tags`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tags: ['あ'.repeat(31)] }),
+    });
+    expect(tooLong.status).toBe(400);
+
+    const tooMany = await app.request(`/api/projects/${created.id}/tags`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tags: Array.from({ length: 21 }, (_, i) => `tag${i}`) }),
+    });
+    expect(tooMany.status).toBe(400);
+
+    // 存在しない ID -> 404
+    const notFound = await app.request('/api/projects/99999/tags', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tags: ['test'] }),
+    });
+    expect(notFound.status).toBe(404);
+
+    // 空配列で全解除
+    const clearRes = await app.request(`/api/projects/${created.id}/tags`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tags: [] }),
+    });
+    expect(clearRes.status).toBe(200);
+    const clearBody = (await clearRes.json()) as { project: ProjectSummary };
+    expect(clearBody.project.tags).toEqual([]);
+
+    // 再設定後にプロジェクト削除すると project_tags もカスケード削除される
+    await app.request(`/api/projects/${created.id}/tags`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tags: ['削除確認'] }),
+    });
+    const beforeDel = db.raw
+      .prepare('SELECT COUNT(*) AS cnt FROM project_tags WHERE project_id = ?')
+      .get(created.id) as { cnt: number };
+    expect(Number(beforeDel.cnt)).toBe(1);
+
+    await app.request(`/api/projects/${created.id}`, { method: 'DELETE' });
+    const afterDel = db.raw
+      .prepare('SELECT COUNT(*) AS cnt FROM project_tags WHERE project_id = ?')
+      .get(created.id) as { cnt: number };
+    expect(Number(afterDel.cnt)).toBe(0);
+  });
+
+  it('旧スキーマの project_tags なし DB でも自動作成され tags: [] で取得できる (#21)', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'yahhoh-mig21-'));
+    const legacyPath = path.join(tmpDir, 'legacy21.db');
+    try {
+      const legacy = new DatabaseSync(legacyPath);
+      legacy.exec(`
+        CREATE TABLE projects (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL,
+          prefecture TEXT NOT NULL,
+          municipality TEXT NOT NULL,
+          loa_uri TEXT NOT NULL UNIQUE,
+          scope TEXT NOT NULL DEFAULT 'district',
+          load_status TEXT NOT NULL DEFAULT 'ready',
+          load_total INTEGER NOT NULL DEFAULT 0,
+          load_done INTEGER NOT NULL DEFAULT 0,
+          load_error TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        INSERT INTO projects (id, name, prefecture, municipality, loa_uri, scope, load_status)
+        VALUES (1, '千葉県柏市', '千葉県', '柏市', 'https://uedayou.net/loa/千葉県柏市', 'district', 'ready');
+      `);
+      legacy.close();
+
+      const migrated = createDatabase(legacyPath);
+      const testApp = createApp({
+        db: migrated.raw,
+        municipalities: TEST_MUNICIPALITIES,
+        uploadsDir,
+        loaFetcher: mockLoaFetcher,
+      });
+      const res = await testApp.request('/api/projects');
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { items: ProjectSummary[] };
+      expect(body.items).toHaveLength(1);
+      expect(body.items[0].tags).toEqual([]);
+      migrated.close();
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

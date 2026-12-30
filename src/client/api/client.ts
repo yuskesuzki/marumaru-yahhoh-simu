@@ -54,7 +54,8 @@ export const api = {
 
   async createProject(
     loaUri: string,
-    scope: ProjectScope = 'district'
+    scope: ProjectScope = 'district',
+    tags: string[] = []
   ): Promise<
     | { ok: true; project: ProjectSummary }
     | { ok: false; conflict: true; existingProjectId: number; message: string }
@@ -63,7 +64,7 @@ export const api = {
       const res = await request<CreateProjectResponse>('/api/projects', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ loaUri, scope }),
+        body: JSON.stringify({ loaUri, scope, tags }),
       });
       return { ok: true, project: res.project };
     } catch (err) {
@@ -171,6 +172,14 @@ export const api = {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ scope }),
+    });
+  },
+
+  updateProjectTags(projectId: number, tags: string[]): Promise<{ project: ProjectSummary }> {
+    return request<{ project: ProjectSummary }>(`/api/projects/${projectId}/tags`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tags }),
     });
   },
 

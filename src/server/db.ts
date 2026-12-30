@@ -134,6 +134,17 @@ export function createDatabase(dbPath: string): AppDatabase {
     );
 
     CREATE INDEX IF NOT EXISTS idx_spot_photos_spot_id ON spot_photos(spot_id);
+
+    CREATE TABLE IF NOT EXISTS project_tags (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      tag TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(project_id, tag)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_project_tags_project_id ON project_tags(project_id);
+    CREATE INDEX IF NOT EXISTS idx_project_tags_tag ON project_tags(tag);
   `);
 
   // 既存DB向けマイグレーション: projects テーブルに scope カラムを追加

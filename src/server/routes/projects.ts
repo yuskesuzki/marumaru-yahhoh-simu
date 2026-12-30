@@ -48,7 +48,75 @@ interface ProjectRow {
   spot_count: number;
 }
 
-function mapProjectSummary(row: ProjectRow): ProjectSummary {
+const MAX_TAGS_PER_PROJECT = 20;
+const MAX_TAG_LENGTH = 30;
+
+function normalizeTags(
+  raw: unknown
+): { ok: true; tags: string[] } | { ok: false; error: string } {
+  if (!Array.isArray(raw)) {
+    return { ok: false, error: 'tags は文字列の配列で指定してください。' };
+  }
+  const seen = new Set<string>();
+  const tags: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') {
+      return { ok: false, error: 'タグは文字列で指定してください。' };
+    }
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    if (Array.from(trimmed).length > MAX_TAG_LENGTH) {
+      return { ok: false, error: `タグは1つあたり${MAX_TAG_LENGTH}文字以内で入力してください。` };
+    }
+    if (seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    tags.push(trimmed);
+  }
+  if (tags.length > MAX_TAGS_PER_PROJECT) {
+    return {
+      ok: false,
+      error: `タグは1プロジェクトあたり最大${MAX_TAGS_PER_PROJECT}個まで設定できます。`,
+    };
+  }
+  return { ok: true, tags };
+}
+
+function getProjectTags(db: DatabaseSync, projectId: number): string[] {
+  const rows = db
+    .prepare('SELECT tag FROM project_tags WHERE project_id = ? ORDER BY id ASC')
+    .all(projectId) as unknown as Array<{ tag: string }>;
+  return rows.map((r) => r.tag);
+}
+
+function getAllProjectTagsMap(db: DatabaseSync): Map<number, string[]> {
+  const rows = db
+    .prepare('SELECT project_id, tag FROM project_tags ORDER BY project_id ASC, id ASC')
+    .all() as unknown as Array<{ project_id: number; tag: string }>;
+  const map = new Map<number, string[]>();
+  for (const r of rows) {
+    const list = map.get(r.project_id) ?? [];
+    list.push(r.tag);
+    map.set(r.project_id, list);
+  }
+  return map;
+}
+
+function replaceProjectTags(db: DatabaseSync, projectId: number, tags: string[]): void {
+  db.exec('BEGIN');
+  try {
+    db.prepare('DELETE FROM project_tags WHERE project_id = ?').run(projectId);
+    const insert = db.prepare('INSERT INTO project_tags (project_id, tag) VALUES (?, ?)');
+    for (const tag of tags) {
+      insert.run(projectId, tag);
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+function mapProjectSummary(row: ProjectRow, tags: string[] = []): ProjectSummary {
   const totalDistricts = Number(row.total_districts ?? 0);
   const completedDistricts = Number(row.completed_districts ?? 0);
   const selectedDistricts = Number(row.selected_districts ?? 0);
@@ -68,6 +136,7 @@ function mapProjectSummary(row: ProjectRow): ProjectSummary {
     selectedDistricts,
     unvisitedDistricts: Math.max(0, totalDistricts - completedDistricts - selectedDistricts),
     spotCount: Number(row.spot_count ?? 0),
+    tags,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -123,7 +192,8 @@ export function createProjectsRoute(opts: {
   // 一覧取得（新規作成が先頭）
   app.get('/', (c) => {
     const rows = db.prepare(`${PROJECT_SUMMARY_SQL} ORDER BY p.id DESC`).all() as unknown as ProjectRow[];
-    return c.json({ items: rows.map(mapProjectSummary) });
+    const tagsMap = getAllProjectTagsMap(db);
+    return c.json({ items: rows.map((row) => mapProjectSummary(row, tagsMap.get(row.id) ?? [])) });
   });
 
   // プロジェクト作成
@@ -131,9 +201,19 @@ export function createProjectsRoute(opts: {
     const body = (await c.req.json().catch(() => null)) as {
       loaUri?: string;
       scope?: string;
+      tags?: unknown;
     } | null;
     const loaUri = typeof body?.loaUri === 'string' ? body.loaUri.trim() : '';
     const scope: ProjectScope = body?.scope === 'municipality' ? 'municipality' : 'district';
+
+    let initialTags: string[] = [];
+    if (body?.tags !== undefined) {
+      const parsedTags = normalizeTags(body.tags);
+      if (!parsedTags.ok) {
+        return c.json({ error: parsedTags.error }, 400);
+      }
+      initialTags = parsedTags.tags;
+    }
 
     if (!loaUri) {
       return c.json({ error: '市区町村を選択してください。' }, 400);
@@ -167,6 +247,10 @@ export function createProjectsRoute(opts: {
 
     const projectId = Number(result.lastInsertRowid);
 
+    if (initialTags.length > 0) {
+      replaceProjectTags(db, projectId, initialTags);
+    }
+
     // バックグラウンドで住所LODからポリゴンを取得開始
     if (scope === 'municipality') {
       void loadProjectMunicipalityPolygon(
@@ -185,7 +269,7 @@ export function createProjectsRoute(opts: {
       .prepare(`${PROJECT_SUMMARY_SQL} WHERE p.id = ?`)
       .get(projectId) as unknown as ProjectRow;
 
-    return c.json({ project: mapProjectSummary(row) }, 201);
+    return c.json({ project: mapProjectSummary(row, initialTags) }, 201);
   });
 
   // プロジェクト詳細取得（街区ポリゴン＋訪問ピン簡易一覧）
@@ -280,7 +364,7 @@ export function createProjectsRoute(opts: {
     });
 
     const detail: ProjectDetail = {
-      ...mapProjectSummary(row),
+      ...mapProjectSummary(row, getProjectTags(db, id)),
       districts,
     };
 
@@ -589,7 +673,7 @@ export function createProjectsRoute(opts: {
       const currentRow = db
         .prepare(`${PROJECT_SUMMARY_SQL} WHERE p.id = ?`)
         .get(id) as unknown as ProjectRow;
-      return c.json({ project: mapProjectSummary(currentRow) });
+      return c.json({ project: mapProjectSummary(currentRow, getProjectTags(db, id)) });
     }
 
     const targetCountRow = db
@@ -631,7 +715,37 @@ export function createProjectsRoute(opts: {
       .prepare(`${PROJECT_SUMMARY_SQL} WHERE p.id = ?`)
       .get(id) as unknown as ProjectRow;
 
-    return c.json({ project: mapProjectSummary(updatedRow) });
+    return c.json({ project: mapProjectSummary(updatedRow, getProjectTags(db, id)) });
+  });
+
+  // プロジェクトのタグ更新（Issue #21）
+  app.patch('/:id/tags', async (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) {
+      return c.json({ error: '無効なプロジェクトIDです。' }, 400);
+    }
+
+    const body = (await c.req.json().catch(() => null)) as { tags?: unknown } | null;
+    const parsed = normalizeTags(body?.tags);
+    if (!parsed.ok) {
+      return c.json({ error: parsed.error }, 400);
+    }
+
+    const project = db.prepare('SELECT id FROM projects WHERE id = ?').get(id) as
+      | { id: number }
+      | undefined;
+    if (!project) {
+      return c.json({ error: 'プロジェクトが見つかりません。' }, 404);
+    }
+
+    replaceProjectTags(db, id, parsed.tags);
+    db.prepare(`UPDATE projects SET updated_at = datetime('now') WHERE id = ?`).run(id);
+
+    const updatedRow = db
+      .prepare(`${PROJECT_SUMMARY_SQL} WHERE p.id = ?`)
+      .get(id) as unknown as ProjectRow;
+
+    return c.json({ project: mapProjectSummary(updatedRow, parsed.tags) });
   });
 
   // 街区データ再取得
@@ -672,7 +786,7 @@ export function createProjectsRoute(opts: {
       .prepare(`${PROJECT_SUMMARY_SQL} WHERE p.id = ?`)
       .get(id) as unknown as ProjectRow;
 
-    return c.json({ project: mapProjectSummary(row) });
+    return c.json({ project: mapProjectSummary(row, getProjectTags(db, id)) });
   });
 
   // ロケ地リセット
