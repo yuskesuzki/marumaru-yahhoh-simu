@@ -25,6 +25,7 @@ export function createDatabase(dbPath: string): AppDatabase {
       prefecture TEXT NOT NULL,
       municipality TEXT NOT NULL,
       loa_uri TEXT NOT NULL UNIQUE,
+      scope TEXT NOT NULL DEFAULT 'district',
       load_status TEXT NOT NULL DEFAULT 'loading',
       load_total INTEGER NOT NULL DEFAULT 0,
       load_done INTEGER NOT NULL DEFAULT 0,
@@ -111,6 +112,7 @@ export function createDatabase(dbPath: string): AppDatabase {
       name TEXT NOT NULL,
       address TEXT NOT NULL DEFAULT '',
       phone TEXT NOT NULL DEFAULT '',
+      url TEXT NOT NULL DEFAULT '',
       comment TEXT NOT NULL DEFAULT '',
       lat REAL NOT NULL,
       lng REAL NOT NULL,
@@ -133,7 +135,14 @@ export function createDatabase(dbPath: string): AppDatabase {
     CREATE INDEX IF NOT EXISTS idx_spot_photos_spot_id ON spot_photos(spot_id);
   `);
 
-  // 既存DB向けマイグレーション: spots テーブルに address / phone カラムを追加
+  // 既存DB向けマイグレーション: projects テーブルに scope カラムを追加
+  const projectColumns = db.prepare('PRAGMA table_info(projects)').all() as unknown as Array<{ name: string }>;
+  const existingProjectCols = new Set(projectColumns.map((col) => col.name));
+  if (!existingProjectCols.has('scope')) {
+    db.exec("ALTER TABLE projects ADD COLUMN scope TEXT NOT NULL DEFAULT 'district';");
+  }
+
+  // 既存DB向けマイグレーション: spots テーブルに address / phone / url カラムを追加
   const spotColumns = db.prepare('PRAGMA table_info(spots)').all() as unknown as Array<{ name: string }>;
   const existingColumnNames = new Set(spotColumns.map((col) => col.name));
   if (!existingColumnNames.has('address')) {
@@ -141,6 +150,9 @@ export function createDatabase(dbPath: string): AppDatabase {
   }
   if (!existingColumnNames.has('phone')) {
     db.exec("ALTER TABLE spots ADD COLUMN phone TEXT NOT NULL DEFAULT '';");
+  }
+  if (!existingColumnNames.has('url')) {
+    db.exec("ALTER TABLE spots ADD COLUMN url TEXT NOT NULL DEFAULT '';");
   }
 
   // 既存DB向けマイグレーション: districts テーブルに subpolygons_loaded / dissolved カラムを追加

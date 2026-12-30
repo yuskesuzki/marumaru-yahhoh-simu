@@ -4,7 +4,11 @@ import { serve } from '@hono/node-server';
 import type { MunicipalityMaster } from '../shared/types.js';
 import { createApp } from './app.js';
 import { createDatabase } from './db.js';
-import { loadProjectDistricts } from './loa.js';
+import {
+  loadProjectDistricts,
+  loadProjectMunicipalityPolygon,
+} from './loa.js';
+import type { ProjectScope } from '../shared/types.js';
 
 const PORT = Number(process.env.PORT ?? (process.env.NODE_ENV === 'production' ? 3000 : 3001));
 const ROOT_DIR = process.cwd();
@@ -31,12 +35,22 @@ const db = createDatabase(DB_PATH);
 
 // 前回異常終了時に loading のまま残ったプロジェクトがあれば再開する
 const stuckProjects = db.raw
-  .prepare("SELECT id, name, loa_uri FROM projects WHERE load_status = 'loading'")
-  .all() as unknown as Array<{ id: number; name: string; loa_uri: string }>;
+  .prepare("SELECT id, name, municipality, loa_uri, scope FROM projects WHERE load_status = 'loading'")
+  .all() as unknown as Array<{
+  id: number;
+  name: string;
+  municipality: string;
+  loa_uri: string;
+  scope: ProjectScope;
+}>;
 
 for (const p of stuckProjects) {
   console.log(`[server] 未完了プロジェクトの取得を再開します: ${p.name} (#${p.id})`);
-  void loadProjectDistricts(db.raw, p.id, p.loa_uri, p.name);
+  if (p.scope === 'municipality') {
+    void loadProjectMunicipalityPolygon(db.raw, p.id, p.loa_uri, p.municipality, p.name);
+  } else {
+    void loadProjectDistricts(db.raw, p.id, p.loa_uri, p.name);
+  }
 }
 
 const hasStaticBuild = fs.existsSync(path.join(STATIC_DIR, 'index.html'));

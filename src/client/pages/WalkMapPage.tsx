@@ -147,6 +147,8 @@ export function WalkMapPage() {
   const [statusUpdating, setStatusUpdating] = useState(false);
   const [locating, setLocating] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [mapZoom, setMapZoom] = useState(15);
+  const [viewportTick, setViewportTick] = useState(0);
 
   // Issue #1: 住所ジオコーディング
   const [searchAddress, setSearchAddress] = useState('');
@@ -188,7 +190,7 @@ export function WalkMapPage() {
     movingStateRef.current = movingState;
   }, [movingState]);
 
-  const fetchDistrict = useCallback(async () => {
+  const fetchDistrict = useCallback(async (silent = false) => {
     if (!Number.isInteger(numericDistrictId) || numericDistrictId <= 0) {
       setError('無効な街区IDです。');
       setLoading(false);
@@ -199,15 +201,26 @@ export function WalkMapPage() {
       setDistrict(data);
       setError(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '街区データの取得に失敗しました。');
+      if (!silent) {
+        setError(err instanceof Error ? err.message : '街区データの取得に失敗しました。');
+      }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, [numericDistrictId]);
 
   useEffect(() => {
     void fetchDistrict();
   }, [fetchDistrict]);
+
+  // 市区町村単位プロジェクトで街区（町名）ポリゴンを非同期取得中の間は進捗ポーリング
+  useEffect(() => {
+    if (!district?.subpolygonsLoading) return;
+    const timer = window.setInterval(() => {
+      void fetchDistrict(true);
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [district?.subpolygonsLoading, fetchDistrict]);
 
   // 街区ポリゴンを常に塗りつぶし、個別住所ポリゴン（丁目・小字等）がある場合は境界線を重ねて描画
   // （丁目を持たない飛び地ポリゴンも親街区の塗りつぶしで漏れなく表示する）
@@ -322,6 +335,7 @@ export function WalkMapPage() {
     map.on('load', () => {
       mapReadyRef.current = true;
       syncPolygonLayer(map, district);
+      setMapZoom(map.getZoom());
 
       if (Number.isFinite(minLng) && Number.isFinite(minLat) && (maxLng > minLng || maxLat > minLat)) {
         map.fitBounds(
@@ -331,7 +345,17 @@ export function WalkMapPage() {
           ],
           { padding: 48, maxZoom: 17, duration: 0 }
         );
+        setMapZoom(map.getZoom());
       }
+    });
+
+    map.on('zoomend', () => {
+      setMapZoom(map.getZoom());
+    });
+
+    map.on('moveend', () => {
+      setMapZoom(map.getZoom());
+      setViewportTick((t) => t + 1);
     });
 
     map.on('click', (e) => {
@@ -399,8 +423,17 @@ export function WalkMapPage() {
     subLabelMarkersRef.current = [];
 
     if (district.subpolygons.length === 0) return;
+    // ポリゴン数が多い市区町村単位プロジェクトではズームアウト時の密集・負荷を抑える
+    if (district.subpolygons.length > 50 && mapZoom < 14) return;
+    if (district.subpolygons.length > 20 && mapZoom < 13.5) return;
 
-    subLabelMarkersRef.current = district.subpolygons.map((sd) => {
+    const bounds = map.getBounds();
+    const visibleSubs =
+      district.subpolygons.length > 20
+        ? district.subpolygons.filter((sd) => bounds.contains([sd.centerLng, sd.centerLat]))
+        : district.subpolygons;
+
+    subLabelMarkersRef.current = visibleSubs.map((sd) => {
       const shortLabel = sd.name.startsWith(district.name)
         ? sd.name.slice(district.name.length) || sd.name
         : sd.name;
@@ -412,7 +445,7 @@ export function WalkMapPage() {
         .setLngLat([sd.centerLng, sd.centerLat])
         .addTo(map);
     });
-  }, [district]);
+  }, [district, mapZoom, viewportTick]);
 
   // 背景地図切替（setStyle を使わず visibility 切替でポリゴン消失を防止）
   useEffect(() => {
@@ -1002,6 +1035,19 @@ export function WalkMapPage() {
                 この位置で確定
               </button>
             </div>
+          </div>
+        )}
+
+        {/* 街区ポリゴン非同期取得中の進捗チップ（市区町村単位プロジェクト初回表示時） */}
+        {district.subpolygonsLoading && (
+          <div className="pointer-events-none absolute left-1/2 top-3 z-20 inline-flex -translate-x-1/2 items-center gap-2 rounded-xl border border-blue-200 bg-white/95 px-3 py-1.5 text-xs font-bold text-blue-800 shadow-md backdrop-blur">
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-600" />
+            <span>
+              丁目・街区ポリゴンを取得中...
+              {district.subpolygonsTotal > 0
+                ? ` (${district.subpolygonsDone} / ${district.subpolygonsTotal} 町名)`
+                : ''}
+            </span>
           </div>
         )}
 

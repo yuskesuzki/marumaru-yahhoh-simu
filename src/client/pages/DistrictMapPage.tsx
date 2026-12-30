@@ -250,9 +250,16 @@ export function DistrictMapPage() {
               <ArrowLeft className="h-4 w-4" />
             </button>
             <div className="min-w-0">
-              <h1 className="truncate text-base font-black text-slate-900 sm:text-lg">
-                {project.name}
-              </h1>
+              <div className="flex items-center gap-2">
+                <h1 className="truncate text-base font-black text-slate-900 sm:text-lg">
+                  {project.name}
+                </h1>
+                {project.scope === 'municipality' && (
+                  <span className="shrink-0 rounded-full border border-blue-200 bg-blue-50 px-2 py-0.5 text-[10px] font-bold text-blue-700">
+                    市区町村単位
+                  </span>
+                )}
+              </div>
               <div className="flex items-center gap-2.5 text-[11px] font-semibold text-slate-500">
                 <span className="flex items-center gap-1">
                   <span className="h-2 w-2 rounded-full bg-emerald-500" />

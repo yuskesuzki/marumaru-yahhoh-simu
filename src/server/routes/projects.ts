@@ -13,6 +13,7 @@ import type {
   PdfPaperSize,
   ProjectDetail,
   ProjectLoadStatus,
+  ProjectScope,
   ProjectSummary,
   SpotPin,
 } from '../../shared/types.js';
@@ -20,6 +21,7 @@ import { buildAttachmentHeader, buildExportFeatureCollection } from '../geojson.
 import {
   ensureProjectDistrictsDissolved,
   loadProjectDistricts,
+  loadProjectMunicipalityPolygon,
   loadProjectSubpolygons,
   type LoaFetcher,
 } from '../loa.js';
@@ -31,6 +33,7 @@ interface ProjectRow {
   prefecture: string;
   municipality: string;
   loa_uri: string;
+  scope: ProjectScope;
   load_status: ProjectLoadStatus;
   load_total: number;
   load_done: number;
@@ -53,6 +56,7 @@ function mapProjectSummary(row: ProjectRow): ProjectSummary {
     prefecture: row.prefecture,
     municipality: row.municipality,
     loaUri: row.loa_uri,
+    scope: row.scope === 'municipality' ? 'municipality' : 'district',
     loadStatus: row.load_status,
     loadTotal: row.load_total,
     loadDone: row.load_done,
@@ -74,6 +78,7 @@ const PROJECT_SUMMARY_SQL = `
     p.prefecture,
     p.municipality,
     p.loa_uri,
+    p.scope,
     p.load_status,
     p.load_total,
     p.load_done,
@@ -121,8 +126,12 @@ export function createProjectsRoute(opts: {
 
   // プロジェクト作成
   app.post('/', async (c) => {
-    const body = (await c.req.json().catch(() => null)) as { loaUri?: string } | null;
+    const body = (await c.req.json().catch(() => null)) as {
+      loaUri?: string;
+      scope?: string;
+    } | null;
     const loaUri = typeof body?.loaUri === 'string' ? body.loaUri.trim() : '';
+    const scope: ProjectScope = body?.scope === 'municipality' ? 'municipality' : 'district';
 
     if (!loaUri) {
       return c.json({ error: '市区町村を選択してください。' }, 400);
@@ -149,15 +158,26 @@ export function createProjectsRoute(opts: {
 
     const result = db
       .prepare(
-        `INSERT INTO projects (name, prefecture, municipality, loa_uri, load_status, load_total, load_done)
-         VALUES (?, ?, ?, ?, 'loading', 0, 0)`
+        `INSERT INTO projects (name, prefecture, municipality, loa_uri, scope, load_status, load_total, load_done)
+         VALUES (?, ?, ?, ?, ?, 'loading', 0, 0)`
       )
-      .run(muni.fullName, muni.prefecture, muni.municipality, muni.loaUri);
+      .run(muni.fullName, muni.prefecture, muni.municipality, muni.loaUri, scope);
 
     const projectId = Number(result.lastInsertRowid);
 
-    // バックグラウンドで住所LODから街区ポリゴンを取得開始
-    void loadProjectDistricts(db, projectId, muni.loaUri, muni.fullName, loaFetcher);
+    // バックグラウンドで住所LODからポリゴンを取得開始
+    if (scope === 'municipality') {
+      void loadProjectMunicipalityPolygon(
+        db,
+        projectId,
+        muni.loaUri,
+        muni.municipality,
+        muni.fullName,
+        loaFetcher
+      );
+    } else {
+      void loadProjectDistricts(db, projectId, muni.loaUri, muni.fullName, loaFetcher);
+    }
 
     const row = db
       .prepare(`${PROJECT_SUMMARY_SQL} WHERE p.id = ?`)
@@ -298,7 +318,7 @@ export function createProjectsRoute(opts: {
 
     const spotRows = db
       .prepare(
-        `SELECT id, district_id, project_id, name, address, phone, comment, lat, lng, created_at, updated_at
+        `SELECT id, district_id, project_id, name, address, phone, url, comment, lat, lng, created_at, updated_at
          FROM spots
          WHERE project_id = ?
          ORDER BY id ASC`
@@ -310,6 +330,7 @@ export function createProjectsRoute(opts: {
       name: string;
       address: string;
       phone: string;
+      url: string;
       comment: string;
       lat: number;
       lng: number;
@@ -390,6 +411,7 @@ export function createProjectsRoute(opts: {
         name: s.name,
         address: s.address ?? '',
         phone: s.phone ?? '',
+        url: s.url ?? '',
         comment: s.comment,
         lat: s.lat,
         lng: s.lng,
@@ -528,8 +550,10 @@ export function createProjectsRoute(opts: {
     }
 
     const project = db
-      .prepare('SELECT id, name, loa_uri FROM projects WHERE id = ?')
-      .get(id) as { id: number; name: string; loa_uri: string } | undefined;
+      .prepare('SELECT id, name, municipality, loa_uri, scope FROM projects WHERE id = ?')
+      .get(id) as
+      | { id: number; name: string; municipality: string; loa_uri: string; scope: ProjectScope }
+      | undefined;
 
     if (!project) {
       return c.json({ error: 'プロジェクトが見つかりません。' }, 404);
@@ -539,7 +563,18 @@ export function createProjectsRoute(opts: {
       `UPDATE projects SET load_status = 'loading', load_error = NULL, updated_at = datetime('now') WHERE id = ?`
     ).run(id);
 
-    void loadProjectDistricts(db, project.id, project.loa_uri, project.name, loaFetcher);
+    if (project.scope === 'municipality') {
+      void loadProjectMunicipalityPolygon(
+        db,
+        project.id,
+        project.loa_uri,
+        project.municipality,
+        project.name,
+        loaFetcher
+      );
+    } else {
+      void loadProjectDistricts(db, project.id, project.loa_uri, project.name, loaFetcher);
+    }
 
     const row = db
       .prepare(`${PROJECT_SUMMARY_SQL} WHERE p.id = ?`)

@@ -329,6 +329,10 @@ export async function reverseGeocode(
         };
       }
     }
+    // 丁目サブポリゴンに未ヒットの場合（例: 丁目なし飛び地）、loa_cache の町名ポリゴンを確認
+    const fromCacheTown = findAddressFromCacheTables(db, lat, lng);
+    if (fromCacheTown) return fromCacheTown;
+
     return {
       address: hitDistrict.full_name,
       prefecture: hitDistrict.prefecture,

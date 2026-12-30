@@ -23,10 +23,24 @@ function isValidLatLng(lat: number, lng: number): boolean {
   return Number.isFinite(lat) && Number.isFinite(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180;
 }
 
+function validateOptionalUrl(raw: string): { valid: true; value: string } | { valid: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { valid: true, value: '' };
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { valid: false, error: 'URLは http:// または https:// で始まる形式で入力してください。' };
+    }
+    return { valid: true, value: trimmed };
+  } catch {
+    return { valid: false, error: '有効なURL（例: https://example.com）を入力してください。' };
+  }
+}
+
 function getSpotWithPhotos(db: DatabaseSync, spotId: number): SpotItem | null {
   const row = db
     .prepare(
-      `SELECT id, district_id, project_id, name, address, phone, comment, lat, lng, created_at, updated_at
+      `SELECT id, district_id, project_id, name, address, phone, url, comment, lat, lng, created_at, updated_at
        FROM spots WHERE id = ?`
     )
     .get(spotId) as
@@ -37,6 +51,7 @@ function getSpotWithPhotos(db: DatabaseSync, spotId: number): SpotItem | null {
         name: string;
         address: string;
         phone: string;
+        url: string;
         comment: string;
         lat: number;
         lng: number;
@@ -78,6 +93,7 @@ function getSpotWithPhotos(db: DatabaseSync, spotId: number): SpotItem | null {
     name: row.name,
     address: row.address ?? '',
     phone: row.phone ?? '',
+    url: row.url ?? '',
     comment: row.comment,
     lat: row.lat,
     lng: row.lng,
@@ -173,12 +189,16 @@ export function createDistrictSpotsRoute(db: DatabaseSync, uploadsDir: string) {
     const name = String(formData.get('name') ?? '').trim();
     const address = String(formData.get('address') ?? '').trim();
     const phone = String(formData.get('phone') ?? '').trim();
+    const urlCheck = validateOptionalUrl(String(formData.get('url') ?? ''));
     const comment = String(formData.get('comment') ?? '').trim();
     const lat = Number(formData.get('lat'));
     const lng = Number(formData.get('lng'));
 
     if (!name) {
       return c.json({ error: '訪問場所名を入力してください。' }, 400);
+    }
+    if (!urlCheck.valid) {
+      return c.json({ error: urlCheck.error }, 400);
     }
     if (!isValidLatLng(lat, lng)) {
       return c.json({ error: '有効な緯度・経度を指定してください。' }, 400);
@@ -192,10 +212,10 @@ export function createDistrictSpotsRoute(db: DatabaseSync, uploadsDir: string) {
 
     const result = db
       .prepare(
-        `INSERT INTO spots (district_id, project_id, name, address, phone, comment, lat, lng)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO spots (district_id, project_id, name, address, phone, url, comment, lat, lng)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
-      .run(districtId, district.project_id, name, address, phone, comment, lat, lng);
+      .run(districtId, district.project_id, name, address, phone, urlCheck.value, comment, lat, lng);
 
     const spotId = Number(result.lastInsertRowid);
     await savePhotoFiles(db, uploadsDir, spotId, files);
@@ -248,9 +268,13 @@ export function createSpotsRoute(db: DatabaseSync, uploadsDir: string) {
     const name = String(formData.get('name') ?? '').trim();
     const address = String(formData.get('address') ?? '').trim();
     const phone = String(formData.get('phone') ?? '').trim();
+    const urlCheck = validateOptionalUrl(String(formData.get('url') ?? ''));
     const comment = String(formData.get('comment') ?? '').trim();
     if (!name) {
       return c.json({ error: '訪問場所名を入力してください。' }, 400);
+    }
+    if (!urlCheck.valid) {
+      return c.json({ error: urlCheck.error }, 400);
     }
 
     const latRaw = formData.get('lat');
@@ -288,12 +312,12 @@ export function createSpotsRoute(db: DatabaseSync, uploadsDir: string) {
 
     if (nextLat !== null && nextLng !== null) {
       db.prepare(
-        `UPDATE spots SET name = ?, address = ?, phone = ?, comment = ?, lat = ?, lng = ?, updated_at = datetime('now') WHERE id = ?`
-      ).run(name, address, phone, comment, nextLat, nextLng, spotId);
+        `UPDATE spots SET name = ?, address = ?, phone = ?, url = ?, comment = ?, lat = ?, lng = ?, updated_at = datetime('now') WHERE id = ?`
+      ).run(name, address, phone, urlCheck.value, comment, nextLat, nextLng, spotId);
     } else {
       db.prepare(
-        `UPDATE spots SET name = ?, address = ?, phone = ?, comment = ?, updated_at = datetime('now') WHERE id = ?`
-      ).run(name, address, phone, comment, spotId);
+        `UPDATE spots SET name = ?, address = ?, phone = ?, url = ?, comment = ?, updated_at = datetime('now') WHERE id = ?`
+      ).run(name, address, phone, urlCheck.value, comment, spotId);
     }
 
     const filesToRemove: string[] = [];

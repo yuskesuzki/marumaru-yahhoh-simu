@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Camera, Loader2, LocateFixed, MapPin, Move, Phone, Trash2, X } from 'lucide-react';
+import { Camera, ExternalLink, Loader2, LocateFixed, MapPin, Move, Phone, Trash2, X } from 'lucide-react';
 import type { ReverseGeocodeResult, SpotItem, SpotPhoto } from '../../shared/types';
 import { api } from '../api/client';
 import { useToast } from './Toast';
@@ -37,6 +37,7 @@ export function SpotDialog({
   const [name, setName] = useState('');
   const [address, setAddress] = useState('');
   const [phone, setPhone] = useState('');
+  const [url, setUrl] = useState('');
   const [comment, setComment] = useState('');
   const [existingPhotos, setExistingPhotos] = useState<SpotPhoto[]>([]);
   const [deletePhotoIds, setDeletePhotoIds] = useState<number[]>([]);
@@ -55,6 +56,7 @@ export function SpotDialog({
     setName(spot?.name ?? '');
     setAddress(mode === 'create' ? (initialAddress ?? '') : (spot?.address ?? ''));
     setPhone(spot?.phone ?? '');
+    setUrl(spot?.url ?? '');
     setComment(spot?.comment ?? '');
     setExistingPhotos(spot?.photos ?? []);
     setDeletePhotoIds([]);
@@ -104,6 +106,7 @@ export function SpotDialog({
       formData.append('name', trimmedName);
       formData.append('address', address.trim());
       formData.append('phone', phone.trim());
+      formData.append('url', url.trim());
       formData.append('comment', comment.trim());
       if (mode === 'create') {
         formData.append('lat', String(lat));
@@ -326,6 +329,35 @@ export function SpotDialog({
                   readOnly={readOnly}
                   onChange={(e) => setPhone(e.target.value)}
                   placeholder="例: 04-7100-0000"
+                  className="h-11 w-full rounded-xl border border-slate-300 bg-white px-3.5 text-base text-slate-900 outline-none focus:border-orange-500 focus:ring-2 focus:ring-orange-500/20 read-only:bg-slate-50"
+                />
+              </div>
+
+              <div>
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <label htmlFor="spot-url" className="block text-sm font-bold text-slate-700">
+                    URL
+                  </label>
+                  {/^https?:\/\/\S+/i.test(url.trim()) && (
+                    <a
+                      href={url.trim()}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs font-bold text-blue-700 hover:bg-blue-100"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      リンクを開く
+                    </a>
+                  )}
+                </div>
+                <input
+                  id="spot-url"
+                  type="url"
+                  inputMode="url"
+                  value={url}
+                  readOnly={readOnly}
+                  onChange={(e) => setUrl(e.target.value)}
+                  placeholder="例: https://example.com"
                   className="h-11 w-full rounded-xl border border-slate-300 bg-white px-3.5 text-base text-slate-900 outline-none focus:border-orange-500 focus:ring-2 focus:ring-orange-500/20 read-only:bg-slate-50"
                 />
               </div>

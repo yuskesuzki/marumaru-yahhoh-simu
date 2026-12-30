@@ -100,6 +100,9 @@ const mockLoaFetcher: LoaFetcher = {
     if (townUri.endsWith('旭町') && townUri.includes('柏市')) {
       return makeSquareFeature(townUri, '旭町', '千葉県柏市旭町', 139.95, 35.85);
     }
+    if (townUri.endsWith('千葉県柏市')) {
+      return makeSquareFeature(townUri, '柏市', '千葉県柏市', 139.95, 35.85);
+    }
     if (townUri.endsWith('歌舞伎町')) {
       return makeSquareFeature(townUri, '歌舞伎町', '東京都新宿区歌舞伎町', 139.70, 35.69);
     }
@@ -840,5 +843,160 @@ describe('◯◯ヤッホー API 統合テスト', () => {
       .prepare('SELECT geojson FROM districts WHERE id = ?')
       .get(outerDist.id) as { geojson: string };
     expect((JSON.parse(dbRow.geojson).coordinates as number[][][]).length).toBe(1);
+  });
+
+  it('訪問地のURL登録・更新・不正URL拒否・GeoJSON出力・旧DBマイグレーション (#14)', async () => {
+    // 旧スキーマ DB からの scope / url マイグレーション
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'yahhoh-mig14-'));
+    const legacyPath = path.join(tmpDir, 'legacy14.db');
+    try {
+      const legacy = new DatabaseSync(legacyPath);
+      legacy.exec(`
+        CREATE TABLE projects (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL,
+          prefecture TEXT NOT NULL,
+          municipality TEXT NOT NULL,
+          loa_uri TEXT NOT NULL UNIQUE,
+          load_status TEXT NOT NULL DEFAULT 'loading',
+          load_total INTEGER NOT NULL DEFAULT 0,
+          load_done INTEGER NOT NULL DEFAULT 0,
+          load_error TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE TABLE spots (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          district_id INTEGER NOT NULL,
+          project_id INTEGER NOT NULL,
+          name TEXT NOT NULL,
+          address TEXT NOT NULL DEFAULT '',
+          phone TEXT NOT NULL DEFAULT '',
+          comment TEXT NOT NULL DEFAULT '',
+          lat REAL NOT NULL,
+          lng REAL NOT NULL,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        INSERT INTO projects (id, name, prefecture, municipality, loa_uri, load_status)
+        VALUES (1, '千葉県柏市', '千葉県', '柏市', 'https://uedayou.net/loa/千葉県柏市', 'ready');
+        INSERT INTO spots (id, district_id, project_id, name, lat, lng)
+        VALUES (1, 1, 1, '旧スポット', 35.86, 139.96);
+      `);
+      legacy.close();
+      const migrated = createDatabase(legacyPath);
+      const pRow = migrated.raw.prepare('SELECT scope FROM projects WHERE id = 1').get() as { scope: string };
+      const sRow = migrated.raw.prepare('SELECT url FROM spots WHERE id = 1').get() as { url: string };
+      expect(pRow.scope).toBe('district');
+      expect(sRow.url).toBe('');
+      migrated.close();
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+
+    // API での URL 登録・不正 URL 拒否・更新・GeoJSON 出力
+    const createRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ loaUri: TEST_MUNICIPALITIES[0].loaUri }),
+    });
+    const project = ((await createRes.json()) as { project: ProjectSummary }).project;
+    const loaded = await waitForProjectReady(app, project.id);
+    const district = loaded.districts[0];
+
+    // 不正スキーム javascript: は 400
+    const badFd = new FormData();
+    badFd.append('name', '危険な店');
+    badFd.append('url', 'javascript:alert(1)');
+    badFd.append('lat', '35.862');
+    badFd.append('lng', '139.962');
+    const badRes = await app.request(`/api/districts/${district.id}/spots`, {
+      method: 'POST',
+      body: badFd,
+    });
+    expect(badRes.status).toBe(400);
+
+    // 正常 URL 登録
+    const okFd = new FormData();
+    okFd.append('name', '公式ページあり店');
+    okFd.append('url', 'https://example.com/shop');
+    okFd.append('lat', '35.862');
+    okFd.append('lng', '139.962');
+    const okRes = await app.request(`/api/districts/${district.id}/spots`, {
+      method: 'POST',
+      body: okFd,
+    });
+    expect(okRes.status).toBe(201);
+    const created = ((await okRes.json()) as { spot: SpotItem }).spot;
+    expect(created.url).toBe('https://example.com/shop');
+
+    // URL 更新
+    const updFd = new FormData();
+    updFd.append('name', '公式ページあり店');
+    updFd.append('url', 'http://example.com/updated');
+    const updRes = await app.request(`/api/spots/${created.id}`, {
+      method: 'PUT',
+      body: updFd,
+    });
+    expect(updRes.status).toBe(200);
+    const updated = ((await updRes.json()) as { spot: SpotItem }).spot;
+    expect(updated.url).toBe('http://example.com/updated');
+
+    // GeoJSON エクスポートに properties.url が含まれる
+    const geoRes = await app.request(`/api/projects/${project.id}/export/geojson`);
+    const geo = (await geoRes.json()) as ExportFeatureCollection;
+    const spotFeat = geo.features.find((f) => f.properties.featureType === 'spot');
+    expect(spotFeat?.properties.url).toBe('http://example.com/updated');
+  });
+
+  it('市区町村単位プロジェクト作成・街区ポリゴンオンデマンド展開・逆ジオコーディング (#13)', async () => {
+    const createRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        loaUri: TEST_MUNICIPALITIES[0].loaUri,
+        scope: 'municipality',
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const project = ((await createRes.json()) as { project: ProjectSummary }).project;
+    expect(project.scope).toBe('municipality');
+
+    const loaded = await waitForProjectReady(app, project.id);
+    expect(loaded.scope).toBe('municipality');
+    // 市区町村全体 1 ポリゴン（1レコード）のみ
+    expect(loaded.districts).toHaveLength(1);
+    const muniDistrict = loaded.districts[0];
+    expect(muniDistrict.name).toBe('柏市');
+
+    // 街歩き地図を開くと、丁目を持つ「あけぼの」は「あけぼの1丁目」、丁目がない「旭町」は「旭町」として展開される
+    let detail: DistrictDetail | null = null;
+    for (let i = 0; i < 40; i++) {
+      const res = await app.request(`/api/districts/${muniDistrict.id}`);
+      expect(res.status).toBe(200);
+      detail = (await res.json()) as DistrictDetail;
+      if (!detail.subpolygonsLoading && detail.subpolygons.length === 2) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(detail?.projectScope).toBe('municipality');
+    expect(detail?.subpolygonsLoading).toBe(false);
+    expect(detail?.subpolygons.map((s) => s.name).sort()).toEqual(['あけぼの1丁目', '旭町']);
+
+    // 逆ジオコーディングで丁目まで返る（丁目がない町は町名まで返る）
+    const rgRes = await app.request(
+      `/api/reverse-geocode?lat=35.865&lng=139.965&projectId=${project.id}`
+    );
+    expect(rgRes.status).toBe(200);
+    const rg = (await rgRes.json()) as ReverseGeocodeResult;
+    expect(rg.source).toBe('polygon');
+    expect(rg.address).toBe('千葉県柏市あけぼの1丁目');
+
+    const rgAsahiRes = await app.request(
+      `/api/reverse-geocode?lat=35.855&lng=139.955&projectId=${project.id}`
+    );
+    expect(rgAsahiRes.status).toBe(200);
+    const rgAsahi = (await rgAsahiRes.json()) as ReverseGeocodeResult;
+    expect(rgAsahi.source).toBe('polygon');
+    expect(rgAsahi.address).toBe('千葉県柏市旭町');
   });
 });

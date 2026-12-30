@@ -5,13 +5,18 @@ import type {
   DistrictDetail,
   DistrictStatus,
   GeoJsonGeometry,
+  ProjectScope,
   SpotItem,
   SpotPhoto,
 } from '../../shared/types.js';
 
 import { subtractContainedDistricts } from '../dissolve.js';
 import { buildAttachmentHeader, buildExportFeatureCollection } from '../geojson.js';
-import { ensureDistrictSubpolygons, type LoaFetcher } from '../loa.js';
+import {
+  ensureDistrictSubpolygons,
+  startMunicipalitySubpolygonsLoad,
+  type LoaFetcher,
+} from '../loa.js';
 
 const VALID_STATUSES = new Set<DistrictStatus>(['unvisited', 'selected', 'completed']);
 
@@ -30,6 +35,7 @@ export function createDistrictsRoute(db: DatabaseSync, loaFetcher?: LoaFetcher) 
           d.id,
           d.project_id,
           p.name AS project_name,
+          p.scope AS project_scope,
           p.prefecture,
           p.municipality,
           d.name,
@@ -50,6 +56,7 @@ export function createDistrictsRoute(db: DatabaseSync, loaFetcher?: LoaFetcher) 
           id: number;
           project_id: number;
           project_name: string;
+          project_scope: ProjectScope;
           prefecture: string;
           municipality: string;
           name: string;
@@ -70,7 +77,7 @@ export function createDistrictsRoute(db: DatabaseSync, loaFetcher?: LoaFetcher) 
 
     const spotRows = db
       .prepare(
-        `SELECT id, district_id, project_id, name, address, phone, comment, lat, lng, created_at, updated_at
+        `SELECT id, district_id, project_id, name, address, phone, url, comment, lat, lng, created_at, updated_at
          FROM spots
          WHERE district_id = ?
          ORDER BY id ASC`
@@ -82,6 +89,7 @@ export function createDistrictsRoute(db: DatabaseSync, loaFetcher?: LoaFetcher) 
       name: string;
       address: string;
       phone: string;
+      url: string;
       comment: string;
       lat: number;
       lng: number;
@@ -128,6 +136,7 @@ export function createDistrictsRoute(db: DatabaseSync, loaFetcher?: LoaFetcher) 
       name: s.name,
       address: s.address ?? '',
       phone: s.phone ?? '',
+      url: s.url ?? '',
       comment: s.comment,
       lat: s.lat,
       lng: s.lng,
@@ -136,7 +145,25 @@ export function createDistrictsRoute(db: DatabaseSync, loaFetcher?: LoaFetcher) 
       photos: photosBySpot.get(s.id) ?? [],
     }));
 
-    const subpolygons = await ensureDistrictSubpolygons(db, row.id, loaFetcher);
+    const projectScope: ProjectScope =
+      row.project_scope === 'municipality' ? 'municipality' : 'district';
+
+    let subpolygons;
+    let subpolygonsLoading = false;
+    let subpolygonsTotal = 0;
+    let subpolygonsDone = 0;
+
+    if (projectScope === 'municipality') {
+      const state = startMunicipalitySubpolygonsLoad(db, row.id, loaFetcher);
+      subpolygons = state.subpolygons;
+      subpolygonsLoading = state.loading;
+      subpolygonsTotal = state.total;
+      subpolygonsDone = state.done;
+    } else {
+      subpolygons = await ensureDistrictSubpolygons(db, row.id, loaFetcher);
+      subpolygonsTotal = subpolygons.length;
+      subpolygonsDone = subpolygons.length;
+    }
 
     // 街歩き地図の表示時のみ、内包する別街区ポリゴンをくり抜いて返す（DB・GeoJSON・PDFは変更しない）
     const rawGeometry = JSON.parse(row.geojson) as GeoJsonGeometry;
@@ -169,6 +196,7 @@ export function createDistrictsRoute(db: DatabaseSync, loaFetcher?: LoaFetcher) 
       id: row.id,
       projectId: row.project_id,
       projectName: row.project_name,
+      projectScope,
       prefecture: row.prefecture,
       municipality: row.municipality,
       name: row.name,
@@ -181,6 +209,9 @@ export function createDistrictsRoute(db: DatabaseSync, loaFetcher?: LoaFetcher) 
       bbox: rawBBox,
       spots,
       subpolygons,
+      subpolygonsLoading,
+      subpolygonsTotal,
+      subpolygonsDone,
       excludedDistrictNames,
       updatedAt: row.updated_at,
     };
@@ -239,7 +270,7 @@ export function createDistrictsRoute(db: DatabaseSync, loaFetcher?: LoaFetcher) 
 
     const spotRows = db
       .prepare(
-        `SELECT id, district_id, project_id, name, address, phone, comment, lat, lng, created_at, updated_at
+        `SELECT id, district_id, project_id, name, address, phone, url, comment, lat, lng, created_at, updated_at
          FROM spots
          WHERE district_id = ?
          ORDER BY id ASC`
@@ -251,6 +282,7 @@ export function createDistrictsRoute(db: DatabaseSync, loaFetcher?: LoaFetcher) 
       name: string;
       address: string;
       phone: string;
+      url: string;
       comment: string;
       lat: number;
       lng: number;
@@ -322,6 +354,7 @@ export function createDistrictsRoute(db: DatabaseSync, loaFetcher?: LoaFetcher) 
         name: s.name,
         address: s.address ?? '',
         phone: s.phone ?? '',
+        url: s.url ?? '',
         comment: s.comment,
         lat: s.lat,
         lng: s.lng,

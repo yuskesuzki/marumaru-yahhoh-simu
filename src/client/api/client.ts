@@ -6,6 +6,7 @@ import type {
   MunicipalityMaster,
   PdfExportOptions,
   ProjectDetail,
+  ProjectScope,
   ProjectSummary,
   ResetProjectResponse,
   ReverseGeocodeResult,
@@ -51,7 +52,10 @@ export const api = {
     return request<{ items: ProjectSummary[] }>('/api/projects').then((r) => r.items);
   },
 
-  async createProject(loaUri: string): Promise<
+  async createProject(
+    loaUri: string,
+    scope: ProjectScope = 'district'
+  ): Promise<
     | { ok: true; project: ProjectSummary }
     | { ok: false; conflict: true; existingProjectId: number; message: string }
   > {
@@ -59,7 +63,7 @@ export const api = {
       const res = await request<CreateProjectResponse>('/api/projects', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ loaUri }),
+        body: JSON.stringify({ loaUri, scope }),
       });
       return { ok: true, project: res.project };
     } catch (err) {

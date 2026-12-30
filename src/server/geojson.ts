@@ -41,6 +41,7 @@ export interface ExportSpotInput {
   name: string;
   address: string;
   phone: string;
+  url: string;
   comment: string;
   lat: number;
   lng: number;
@@ -133,6 +134,7 @@ export function buildExportFeatureCollection(
       name: s.name,
       address: s.address,
       phone: s.phone,
+      url: s.url,
       comment: s.comment,
       photoCount: s.photoFilenames.length,
       photoFiles: s.photoFilenames.join(','),

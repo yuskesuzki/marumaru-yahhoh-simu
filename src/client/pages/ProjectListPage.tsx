@@ -10,7 +10,7 @@ import {
   Trash2,
   AlertCircle,
 } from 'lucide-react';
-import type { MunicipalityMaster, ProjectSummary } from '../../shared/types';
+import type { MunicipalityMaster, ProjectScope, ProjectSummary } from '../../shared/types';
 import { api } from '../api/client';
 import { MunicipalityAutocomplete } from '../components/MunicipalityAutocomplete';
 import { useToast } from '../components/Toast';
@@ -20,6 +20,7 @@ export function ProjectListPage() {
   const { showToast } = useToast();
 
   const [selectedMuni, setSelectedMuni] = useState<MunicipalityMaster | null>(null);
+  const [scope, setScope] = useState<ProjectScope>('district');
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [creating, setCreating] = useState(false);
@@ -65,7 +66,7 @@ export function ProjectListPage() {
 
     setCreating(true);
     try {
-      const result = await api.createProject(selectedMuni.loaUri);
+      const result = await api.createProject(selectedMuni.loaUri, scope);
       if (result.ok) {
         setProjects((prev) => [result.project, ...prev]);
         setSelectedMuni(null);
@@ -136,24 +137,62 @@ export function ProjectListPage() {
           <h2 className="mb-3 text-base font-extrabold text-slate-900">
             新しい市区町村プロジェクトを作成
           </h2>
-          <form onSubmit={handleCreate} className="flex flex-col gap-3 sm:flex-row sm:items-center">
-            <MunicipalityAutocomplete
-              selected={selectedMuni}
-              onSelect={setSelectedMuni}
-              disabled={creating}
-            />
-            <button
-              type="submit"
-              disabled={!selectedMuni || creating}
-              className="inline-flex h-12 shrink-0 items-center justify-center gap-2 rounded-xl bg-orange-500 px-5 text-sm font-extrabold text-white shadow-sm transition hover:bg-orange-600 active:scale-[0.98] disabled:cursor-not-allowed disabled:bg-slate-300"
-            >
-              {creating ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <Plus className="h-4 w-4" />
-              )}
-              プロジェクト作成
-            </button>
+          <form onSubmit={handleCreate} className="space-y-3">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+              <MunicipalityAutocomplete
+                selected={selectedMuni}
+                onSelect={setSelectedMuni}
+                disabled={creating}
+              />
+              <button
+                type="submit"
+                disabled={!selectedMuni || creating}
+                className="inline-flex h-12 shrink-0 items-center justify-center gap-2 rounded-xl bg-orange-500 px-5 text-sm font-extrabold text-white shadow-sm transition hover:bg-orange-600 active:scale-[0.98] disabled:cursor-not-allowed disabled:bg-slate-300"
+              >
+                {creating ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Plus className="h-4 w-4" />
+                )}
+                プロジェクト作成
+              </button>
+            </div>
+
+            {/* Issue #13: プロジェクトの単位選択 */}
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+              <span className="text-xs font-bold text-slate-600">作成単位:</span>
+              <div className="inline-flex rounded-xl border border-slate-200 bg-slate-50 p-1">
+                <button
+                  type="button"
+                  onClick={() => setScope('district')}
+                  disabled={creating}
+                  className={`rounded-lg px-3.5 py-1.5 text-xs font-bold transition ${
+                    scope === 'district'
+                      ? 'bg-orange-500 text-white shadow-sm'
+                      : 'text-slate-600 hover:bg-white'
+                  }`}
+                >
+                  街区単位（町名ごと）
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setScope('municipality')}
+                  disabled={creating}
+                  className={`rounded-lg px-3.5 py-1.5 text-xs font-bold transition ${
+                    scope === 'municipality'
+                      ? 'bg-blue-600 text-white shadow-sm'
+                      : 'text-slate-600 hover:bg-white'
+                  }`}
+                >
+                  市区町村単位（1エリア）
+                </button>
+              </div>
+              <span className="text-[11px] text-slate-500">
+                {scope === 'district'
+                  ? '町名ごとの街区ポリゴンに分割してロケ地を決定します。'
+                  : '市区町村全体1ポリゴンで作成し、街歩き地図で街区境界・町名を表示します。'}
+              </span>
+            </div>
           </form>
           <p className="mt-2.5 text-xs text-slate-500">
             ※ 政令指定都市は「区」単位で選択できます（例: 千葉県千葉市中央区、北海道札幌市中央区）
@@ -209,12 +248,21 @@ export function ProjectListPage() {
                       className="flex flex-1 flex-col gap-2.5 p-4 text-left sm:p-5"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className="rounded-md bg-orange-100 px-2 py-0.5 text-[11px] font-bold text-orange-800">
                             {project.prefecture}
                           </span>
                           <span className="text-lg font-black text-slate-900">
                             {project.municipality}
+                          </span>
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                              project.scope === 'municipality'
+                                ? 'border border-blue-200 bg-blue-50 text-blue-700'
+                                : 'border border-slate-200 bg-slate-100 text-slate-600'
+                            }`}
+                          >
+                            {project.scope === 'municipality' ? '市区町村単位' : '街区単位'}
                           </span>
                         </div>
                         <ChevronRight className="h-5 w-5 text-slate-400 transition group-hover:translate-x-0.5 group-hover:text-orange-500" />

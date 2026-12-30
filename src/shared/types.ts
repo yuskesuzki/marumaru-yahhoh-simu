@@ -1,5 +1,7 @@
 export type DistrictStatus = 'unvisited' | 'selected' | 'completed';
 
+export type ProjectScope = 'district' | 'municipality';
+
 export type ProjectLoadStatus = 'loading' | 'ready' | 'error';
 
 export type BBox = [number, number, number, number]; // [minLng, minLat, maxLng, maxLat]
@@ -47,6 +49,7 @@ export interface SpotItem {
   name: string;
   address: string;
   phone: string;
+  url: string;
   comment: string;
   lat: number;
   lng: number;
@@ -61,6 +64,7 @@ export interface ProjectSummary {
   prefecture: string;
   municipality: string;
   loaUri: string;
+  scope: ProjectScope;
   loadStatus: ProjectLoadStatus;
   loadTotal: number;
   loadDone: number;
@@ -110,6 +114,7 @@ export interface DistrictDetail {
   id: number;
   projectId: number;
   projectName: string;
+  projectScope: ProjectScope;
   prefecture: string;
   municipality: string;
   name: string;
@@ -122,6 +127,9 @@ export interface DistrictDetail {
   bbox: BBox;
   spots: SpotItem[];
   subpolygons: DistrictSubpolygon[];
+  subpolygonsLoading: boolean;
+  subpolygonsTotal: number;
+  subpolygonsDone: number;
   excludedDistrictNames: string[];
   updatedAt: string;
 }
