@@ -10,6 +10,7 @@ import type {
   ProjectSummary,
   ResetProjectResponse,
   ReverseGeocodeResult,
+  SpotColor,
   SpotItem,
 } from '../../shared/types';
 
@@ -181,6 +182,23 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ tags }),
     });
+  },
+
+  getProjectSpotColors(projectId: number): Promise<SpotColor[]> {
+    return request<{ items: SpotColor[] }>(`/api/projects/${projectId}/spot-colors`).then(
+      (r) => r.items
+    );
+  },
+
+  updateProjectSpotColors(
+    projectId: number,
+    colors: Array<{ id?: number; color: string; label: string }>
+  ): Promise<SpotColor[]> {
+    return request<{ items: SpotColor[] }>(`/api/projects/${projectId}/spot-colors`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ colors }),
+    }).then((r) => r.items);
   },
 
   reverseGeocode(lat: number, lng: number, projectId?: number): Promise<ReverseGeocodeResult> {

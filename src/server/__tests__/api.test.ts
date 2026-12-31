@@ -1274,4 +1274,260 @@ describe('◯◯ヤッホー API 統合テスト', () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('プロジェクト別のピン色・ラベル管理・色付き訪問地点・GeoJSON/PDF反映・色削除時リセット (#22)', async () => {
+    const createRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ loaUri: TEST_MUNICIPALITIES[0].loaUri }),
+    });
+    const project = ((await createRes.json()) as { project: ProjectSummary }).project;
+    const loaded = await waitForProjectReady(app, project.id);
+    const district = loaded.districts[0];
+
+    // デフォルト5色（赤・青・緑・黄・紫）が自動生成される
+    expect(loaded.spotColors).toHaveLength(5);
+    expect(loaded.spotColors.map((c) => c.color)).toEqual([
+      '#ef4444',
+      '#3b82f6',
+      '#22c55e',
+      '#eab308',
+      '#a855f7',
+    ]);
+
+    // ラベル設定＋色変更＋6色目追加
+    const updateColorsRes = await app.request(`/api/projects/${project.id}/spot-colors`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        colors: [
+          { id: loaded.spotColors[0].id, color: '#ef4444', label: 'グルメ' },
+          { id: loaded.spotColors[1].id, color: '#2563eb', label: '観光' },
+          { id: loaded.spotColors[2].id, color: '#22c55e', label: '' },
+          { id: loaded.spotColors[3].id, color: '#eab308', label: '' },
+          { id: loaded.spotColors[4].id, color: '#a855f7', label: '' },
+          { color: '#ec4899', label: 'カフェ' },
+        ],
+      }),
+    });
+    expect(updateColorsRes.status).toBe(200);
+    const updatedColors = ((await updateColorsRes.json()) as { items: ProjectDetail['spotColors'] }).items;
+    expect(updatedColors).toHaveLength(6);
+    expect(updatedColors[0].label).toBe('グルメ');
+    expect(updatedColors[1].color).toBe('#2563eb');
+    expect(updatedColors[5]).toMatchObject({ color: '#ec4899', label: 'カフェ' });
+
+    // バリデーションエラー（0色 / 不正カラー / ラベル31文字）
+    const emptyErr = await app.request(`/api/projects/${project.id}/spot-colors`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ colors: [] }),
+    });
+    expect(emptyErr.status).toBe(400);
+
+    const hexErr = await app.request(`/api/projects/${project.id}/spot-colors`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ colors: [{ color: 'red', label: '' }] }),
+    });
+    expect(hexErr.status).toBe(400);
+
+    const labelErr = await app.request(`/api/projects/${project.id}/spot-colors`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ colors: [{ color: '#ef4444', label: 'あ'.repeat(31) }] }),
+    });
+    expect(labelErr.status).toBe(400);
+
+    // 色付き訪問地点を登録
+    const gourmetColor = updatedColors[0];
+    const cafeColor = updatedColors[5];
+    const fd1 = new FormData();
+    fd1.append('name', 'ラーメン店');
+    fd1.append('lat', '35.862');
+    fd1.append('lng', '139.962');
+    fd1.append('colorId', String(gourmetColor.id));
+    const s1Res = await app.request(`/api/districts/${district.id}/spots`, {
+      method: 'POST',
+      body: fd1,
+    });
+    expect(s1Res.status).toBe(201);
+    const s1 = ((await s1Res.json()) as { spot: SpotItem }).spot;
+    expect(s1.colorId).toBe(gourmetColor.id);
+    expect(s1.color).toBe('#ef4444');
+    expect(s1.colorLabel).toBe('グルメ');
+
+    // 色未設定の既存相当スポット（colorId: null）
+    const fd2 = new FormData();
+    fd2.append('name', '公園');
+    fd2.append('lat', '35.864');
+    fd2.append('lng', '139.964');
+    const s2Res = await app.request(`/api/districts/${district.id}/spots`, {
+      method: 'POST',
+      body: fd2,
+    });
+    expect(s2Res.status).toBe(201);
+    const s2 = ((await s2Res.json()) as { spot: SpotItem }).spot;
+    expect(s2.colorId).toBeNull();
+    expect(s2.color).toBeNull();
+    expect(s2.colorLabel).toBe('');
+
+    // 別プロジェクトの色IDは拒否される
+    const createOther = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ loaUri: TEST_MUNICIPALITIES[2].loaUri }),
+    });
+    const otherProj = ((await createOther.json()) as { project: ProjectSummary }).project;
+    const otherLoaded = await waitForProjectReady(app, otherProj.id);
+    const badColorFd = new FormData();
+    badColorFd.append('name', '不正色スポット');
+    badColorFd.append('lat', '35.863');
+    badColorFd.append('lng', '139.963');
+    badColorFd.append('colorId', String(otherLoaded.spotColors[0].id));
+    const badColorRes = await app.request(`/api/districts/${district.id}/spots`, {
+      method: 'POST',
+      body: badColorFd,
+    });
+    expect(badColorRes.status).toBe(400);
+
+    // 街区詳細・プロジェクト詳細・GeoJSON に色が反映される
+    const distDetail = (await (await app.request(`/api/districts/${district.id}`)).json()) as DistrictDetail;
+    expect(distDetail.spots.find((s) => s.id === s1.id)?.color).toBe('#ef4444');
+    expect(distDetail.spots.find((s) => s.id === s1.id)?.colorLabel).toBe('グルメ');
+
+    const projDetail = (await (await app.request(`/api/projects/${project.id}`)).json()) as ProjectDetail;
+    const pin1 = projDetail.districts
+      .flatMap((d) => d.spots)
+      .find((p) => p.id === s1.id);
+    expect(pin1).toMatchObject({ colorId: gourmetColor.id, color: '#ef4444', colorLabel: 'グルメ' });
+
+    const geo = (await (await app.request(`/api/projects/${project.id}/export/geojson`)).json()) as ExportFeatureCollection;
+    const geoSpot1 = geo.features.find((f) => f.id === `spot-${s1.id}`);
+    expect(geoSpot1?.properties.color).toBe('#ef4444');
+    expect(geoSpot1?.properties.colorLabel).toBe('グルメ');
+
+    // PDF 出力も色付きピンで成功する
+    const pdfRes = await app.request(
+      `/api/projects/${project.id}/export/pdf?paperSize=A4&orientation=auto&grid=1x1&includeIndex=false`
+    );
+    expect(pdfRes.status).toBe(200);
+    const pdfBuf = Buffer.from(await pdfRes.arrayBuffer());
+    expect(pdfBuf.subarray(0, 5).toString()).toBe('%PDF-');
+
+    // PUT /api/spots/:id で色を変更（colorId 未送信なら維持、指定なら変更）
+    const keepFd = new FormData();
+    keepFd.append('name', 'ラーメン店本店');
+    const keepRes = await app.request(`/api/spots/${s1.id}`, { method: 'PUT', body: keepFd });
+    expect(((await keepRes.json()) as { spot: SpotItem }).spot.colorId).toBe(gourmetColor.id);
+
+    const chgFd = new FormData();
+    chgFd.append('name', 'ラーメン店本店');
+    chgFd.append('colorId', String(cafeColor.id));
+    const chgRes = await app.request(`/api/spots/${s1.id}`, { method: 'PUT', body: chgFd });
+    expect(((await chgRes.json()) as { spot: SpotItem }).spot).toMatchObject({
+      colorId: cafeColor.id,
+      color: '#ec4899',
+      colorLabel: 'カフェ',
+    });
+
+    // 使用中の色（カフェ）を削除すると、スポットの color_id は NULL に戻る
+    const delColorRes = await app.request(`/api/projects/${project.id}/spot-colors`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        colors: updatedColors.slice(0, 5).map(({ id, color, label }) => ({ id, color, label })),
+      }),
+    });
+    expect(delColorRes.status).toBe(200);
+
+    const afterDelDist = (await (await app.request(`/api/districts/${district.id}`)).json()) as DistrictDetail;
+    const afterS1 = afterDelDist.spots.find((s) => s.id === s1.id)!;
+    expect(afterS1.colorId).toBeNull();
+    expect(afterS1.color).toBeNull();
+    expect(afterS1.colorLabel).toBe('');
+  });
+
+  it('旧スキーマの color_id / project_spot_colors なし DB から自動マイグレーションする (#22)', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'yahhoh-mig22-'));
+    const legacyPath = path.join(tmpDir, 'legacy22.db');
+    try {
+      const legacy = new DatabaseSync(legacyPath);
+      legacy.exec(`
+        CREATE TABLE projects (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL,
+          prefecture TEXT NOT NULL,
+          municipality TEXT NOT NULL,
+          loa_uri TEXT NOT NULL UNIQUE,
+          scope TEXT NOT NULL DEFAULT 'district',
+          load_status TEXT NOT NULL DEFAULT 'ready',
+          load_total INTEGER NOT NULL DEFAULT 0,
+          load_done INTEGER NOT NULL DEFAULT 0,
+          load_error TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE TABLE districts (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          project_id INTEGER NOT NULL,
+          name TEXT NOT NULL,
+          full_name TEXT NOT NULL,
+          loa_uri TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'selected',
+          geojson TEXT NOT NULL,
+          center_lat REAL NOT NULL,
+          center_lng REAL NOT NULL,
+          bbox TEXT NOT NULL,
+          scope TEXT NOT NULL DEFAULT 'district',
+          subpolygons_loaded INTEGER NOT NULL DEFAULT 1,
+          dissolved INTEGER NOT NULL DEFAULT 1,
+          updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+          UNIQUE(project_id, loa_uri)
+        );
+        CREATE TABLE spots (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          district_id INTEGER NOT NULL,
+          project_id INTEGER NOT NULL,
+          name TEXT NOT NULL,
+          address TEXT NOT NULL DEFAULT '',
+          phone TEXT NOT NULL DEFAULT '',
+          url TEXT NOT NULL DEFAULT '',
+          comment TEXT NOT NULL DEFAULT '',
+          lat REAL NOT NULL,
+          lng REAL NOT NULL,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        INSERT INTO projects (id, name, prefecture, municipality, loa_uri, scope, load_status)
+        VALUES (1, '千葉県柏市', '千葉県', '柏市', 'https://uedayou.net/loa/千葉県柏市', 'district', 'ready');
+        INSERT INTO districts (id, project_id, name, full_name, loa_uri, status, geojson, center_lat, center_lng, bbox)
+        VALUES (1, 1, 'あけぼの', '千葉県柏市あけぼの', 'https://uedayou.net/loa/千葉県柏市あけぼの', 'selected', '{"type":"Polygon","coordinates":[[[139.96,35.86],[139.97,35.86],[139.97,35.87],[139.96,35.87],[139.96,35.86]]]}', 35.865, 139.965, '[139.96,35.86,139.97,35.87]');
+        INSERT INTO spots (id, district_id, project_id, name, lat, lng)
+        VALUES (1, 1, 1, '既存ピン', 35.865, 139.965);
+      `);
+      legacy.close();
+
+      const migrated = createDatabase(legacyPath);
+      const testApp = createApp({
+        db: migrated.raw,
+        municipalities: TEST_MUNICIPALITIES,
+        uploadsDir,
+        loaFetcher: mockLoaFetcher,
+      });
+      const res = await testApp.request('/api/districts/1');
+      expect(res.status).toBe(200);
+      const detail = (await res.json()) as DistrictDetail;
+      expect(detail.spotColors).toHaveLength(5);
+      expect(detail.spots[0]).toMatchObject({
+        name: '既存ピン',
+        colorId: null,
+        color: null,
+        colorLabel: '',
+      });
+      migrated.close();
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

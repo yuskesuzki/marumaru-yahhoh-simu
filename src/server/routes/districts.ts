@@ -17,6 +17,7 @@ import {
   startMunicipalitySubpolygonsLoad,
   type LoaFetcher,
 } from '../loa.js';
+import { ensureProjectSpotColors } from '../spot-colors.js';
 
 const VALID_STATUSES = new Set<DistrictStatus>(['unvisited', 'selected', 'completed']);
 
@@ -80,22 +81,30 @@ export function createDistrictsRoute(db: DatabaseSync, loaFetcher?: LoaFetcher) 
     const districtScope: ProjectScope =
       row.district_scope === 'municipality' ? 'municipality' : 'district';
 
+    const spotColors = ensureProjectSpotColors(db, row.project_id);
+
     const spotRows = (
       districtScope === 'municipality'
         ? db
             .prepare(
-              `SELECT id, district_id, project_id, name, address, phone, url, comment, lat, lng, created_at, updated_at
-               FROM spots
-               WHERE project_id = ?
-               ORDER BY id ASC`
+              `SELECT s.id, s.district_id, s.project_id, s.name, s.address, s.phone, s.url, s.comment, s.lat, s.lng,
+                      s.color_id, c.color AS pin_color, c.label AS pin_color_label,
+                      s.created_at, s.updated_at
+               FROM spots s
+               LEFT JOIN project_spot_colors c ON c.id = s.color_id
+               WHERE s.project_id = ?
+               ORDER BY s.id ASC`
             )
             .all(row.project_id)
         : db
             .prepare(
-              `SELECT id, district_id, project_id, name, address, phone, url, comment, lat, lng, created_at, updated_at
-               FROM spots
-               WHERE district_id = ?
-               ORDER BY id ASC`
+              `SELECT s.id, s.district_id, s.project_id, s.name, s.address, s.phone, s.url, s.comment, s.lat, s.lng,
+                      s.color_id, c.color AS pin_color, c.label AS pin_color_label,
+                      s.created_at, s.updated_at
+               FROM spots s
+               LEFT JOIN project_spot_colors c ON c.id = s.color_id
+               WHERE s.district_id = ?
+               ORDER BY s.id ASC`
             )
             .all(id)
     ) as unknown as Array<{
@@ -109,6 +118,9 @@ export function createDistrictsRoute(db: DatabaseSync, loaFetcher?: LoaFetcher) 
       comment: string;
       lat: number;
       lng: number;
+      color_id: number | null;
+      pin_color: string | null;
+      pin_color_label: string | null;
       created_at: string;
       updated_at: string;
     }>;
@@ -168,6 +180,9 @@ export function createDistrictsRoute(db: DatabaseSync, loaFetcher?: LoaFetcher) 
       comment: s.comment,
       lat: s.lat,
       lng: s.lng,
+      colorId: s.color_id ?? null,
+      color: s.pin_color ?? null,
+      colorLabel: s.pin_color_label ?? '',
       createdAt: s.created_at,
       updatedAt: s.updated_at,
       photos: photosBySpot.get(s.id) ?? [],
@@ -236,6 +251,7 @@ export function createDistrictsRoute(db: DatabaseSync, loaFetcher?: LoaFetcher) 
       centerLng: row.center_lng,
       bbox: rawBBox,
       spots,
+      spotColors,
       subpolygons,
       subpolygonsLoading,
       subpolygonsTotal,
@@ -305,18 +321,24 @@ export function createDistrictsRoute(db: DatabaseSync, loaFetcher?: LoaFetcher) 
       exportDistrictScope === 'municipality'
         ? db
             .prepare(
-              `SELECT id, district_id, project_id, name, address, phone, url, comment, lat, lng, created_at, updated_at
-               FROM spots
-               WHERE project_id = ?
-               ORDER BY id ASC`
+              `SELECT s.id, s.district_id, s.project_id, s.name, s.address, s.phone, s.url, s.comment, s.lat, s.lng,
+                      c.color AS pin_color, c.label AS pin_color_label,
+                      s.created_at, s.updated_at
+               FROM spots s
+               LEFT JOIN project_spot_colors c ON c.id = s.color_id
+               WHERE s.project_id = ?
+               ORDER BY s.id ASC`
             )
             .all(row.project_id)
         : db
             .prepare(
-              `SELECT id, district_id, project_id, name, address, phone, url, comment, lat, lng, created_at, updated_at
-               FROM spots
-               WHERE district_id = ?
-               ORDER BY id ASC`
+              `SELECT s.id, s.district_id, s.project_id, s.name, s.address, s.phone, s.url, s.comment, s.lat, s.lng,
+                      c.color AS pin_color, c.label AS pin_color_label,
+                      s.created_at, s.updated_at
+               FROM spots s
+               LEFT JOIN project_spot_colors c ON c.id = s.color_id
+               WHERE s.district_id = ?
+               ORDER BY s.id ASC`
             )
             .all(id)
     ) as unknown as Array<{
@@ -330,6 +352,8 @@ export function createDistrictsRoute(db: DatabaseSync, loaFetcher?: LoaFetcher) 
       comment: string;
       lat: number;
       lng: number;
+      pin_color: string | null;
+      pin_color_label: string | null;
       created_at: string;
       updated_at: string;
     }>;
@@ -414,6 +438,8 @@ export function createDistrictsRoute(db: DatabaseSync, loaFetcher?: LoaFetcher) 
         comment: s.comment,
         lat: s.lat,
         lng: s.lng,
+        color: s.pin_color ?? null,
+        colorLabel: s.pin_color_label ?? '',
         photoFilenames: photoFilesBySpot.get(s.id) ?? [],
         createdAt: s.created_at,
         updatedAt: s.updated_at,

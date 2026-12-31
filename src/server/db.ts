@@ -106,6 +106,19 @@ export function createDatabase(dbPath: string): AppDatabase {
 
     CREATE INDEX IF NOT EXISTS idx_loa_cache_municipality_uri ON loa_cache(municipality_uri);
 
+    CREATE TABLE IF NOT EXISTS project_spot_colors (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      color TEXT NOT NULL,
+      label TEXT NOT NULL DEFAULT '',
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_project_spot_colors_project_id
+      ON project_spot_colors(project_id, sort_order, id);
+
     CREATE TABLE IF NOT EXISTS spots (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       district_id INTEGER NOT NULL REFERENCES districts(id) ON DELETE CASCADE,
@@ -117,6 +130,7 @@ export function createDatabase(dbPath: string): AppDatabase {
       comment TEXT NOT NULL DEFAULT '',
       lat REAL NOT NULL,
       lng REAL NOT NULL,
+      color_id INTEGER REFERENCES project_spot_colors(id) ON DELETE SET NULL,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
@@ -166,6 +180,12 @@ export function createDatabase(dbPath: string): AppDatabase {
   if (!existingColumnNames.has('url')) {
     db.exec("ALTER TABLE spots ADD COLUMN url TEXT NOT NULL DEFAULT '';");
   }
+  if (!existingColumnNames.has('color_id')) {
+    db.exec(
+      'ALTER TABLE spots ADD COLUMN color_id INTEGER REFERENCES project_spot_colors(id) ON DELETE SET NULL;'
+    );
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_spots_color_id ON spots(color_id);');
 
   // 既存DB向けマイグレーション: districts テーブルに subpolygons_loaded / dissolved / scope カラムを追加
   const districtColumns = db.prepare('PRAGMA table_info(districts)').all() as unknown as Array<{ name: string }>;

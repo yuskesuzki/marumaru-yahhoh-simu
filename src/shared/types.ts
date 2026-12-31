@@ -34,12 +34,23 @@ export interface SpotPhoto {
   createdAt: string;
 }
 
+export interface SpotColor {
+  id: number;
+  projectId: number;
+  color: string;
+  label: string;
+  sortOrder: number;
+}
+
 export interface SpotPin {
   id: number;
   districtId: number;
   name: string;
   lat: number;
   lng: number;
+  colorId: number | null;
+  color: string | null;
+  colorLabel: string;
 }
 
 export interface SpotItem {
@@ -53,6 +64,9 @@ export interface SpotItem {
   comment: string;
   lat: number;
   lng: number;
+  colorId: number | null;
+  color: string | null;
+  colorLabel: string;
   createdAt: string;
   updatedAt: string;
   photos: SpotPhoto[];
@@ -97,6 +111,7 @@ export interface DistrictSummary {
 
 export interface ProjectDetail extends ProjectSummary {
   districts: DistrictSummary[];
+  spotColors: SpotColor[];
 }
 
 export interface DistrictSubpolygon {
@@ -127,6 +142,7 @@ export interface DistrictDetail {
   centerLng: number;
   bbox: BBox;
   spots: SpotItem[];
+  spotColors: SpotColor[];
   subpolygons: DistrictSubpolygon[];
   subpolygonsLoading: boolean;
   subpolygonsTotal: number;

@@ -5,6 +5,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { Hono } from 'hono';
 import type { DistrictStatus, ProjectScope, SpotItem, SpotPhoto } from '../../shared/types.js';
 import { removePhotoFiles } from './projects.js';
+import { resolveValidColorId } from '../spot-colors.js';
 
 function isSpotDistrictCompleted(
   db: DatabaseSync,
@@ -53,8 +54,12 @@ function validateOptionalUrl(raw: string): { valid: true; value: string } | { va
 function getSpotWithPhotos(db: DatabaseSync, spotId: number): SpotItem | null {
   const row = db
     .prepare(
-      `SELECT id, district_id, project_id, name, address, phone, url, comment, lat, lng, created_at, updated_at
-       FROM spots WHERE id = ?`
+      `SELECT s.id, s.district_id, s.project_id, s.name, s.address, s.phone, s.url, s.comment, s.lat, s.lng,
+              s.color_id, c.color AS pin_color, c.label AS pin_color_label,
+              s.created_at, s.updated_at
+       FROM spots s
+       LEFT JOIN project_spot_colors c ON c.id = s.color_id
+       WHERE s.id = ?`
     )
     .get(spotId) as
     | {
@@ -68,6 +73,9 @@ function getSpotWithPhotos(db: DatabaseSync, spotId: number): SpotItem | null {
         comment: string;
         lat: number;
         lng: number;
+        color_id: number | null;
+        pin_color: string | null;
+        pin_color_label: string | null;
         created_at: string;
         updated_at: string;
       }
@@ -110,6 +118,9 @@ function getSpotWithPhotos(db: DatabaseSync, spotId: number): SpotItem | null {
     comment: row.comment,
     lat: row.lat,
     lng: row.lng,
+    colorId: row.color_id ?? null,
+    color: row.pin_color ?? null,
+    colorLabel: row.pin_color_label ?? '',
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     photos,
@@ -217,6 +228,11 @@ export function createDistrictSpotsRoute(db: DatabaseSync, uploadsDir: string) {
       return c.json({ error: '有効な緯度・経度を指定してください。' }, 400);
     }
 
+    const colorCheck = resolveValidColorId(db, district.project_id, formData.get('colorId'));
+    if (!colorCheck.ok) {
+      return c.json({ error: colorCheck.error }, 400);
+    }
+
     const files = extractPhotoFiles(formData);
     const fileError = validateImageFiles(files);
     if (fileError) {
@@ -225,10 +241,21 @@ export function createDistrictSpotsRoute(db: DatabaseSync, uploadsDir: string) {
 
     const result = db
       .prepare(
-        `INSERT INTO spots (district_id, project_id, name, address, phone, url, comment, lat, lng)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO spots (district_id, project_id, name, address, phone, url, comment, lat, lng, color_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
-      .run(districtId, district.project_id, name, address, phone, urlCheck.value, comment, lat, lng);
+      .run(
+        districtId,
+        district.project_id,
+        name,
+        address,
+        phone,
+        urlCheck.value,
+        comment,
+        lat,
+        lng,
+        colorCheck.colorId
+      );
 
     const spotId = Number(result.lastInsertRowid);
     await savePhotoFiles(db, uploadsDir, spotId, files);
@@ -330,15 +357,35 @@ export function createSpotsRoute(db: DatabaseSync, uploadsDir: string) {
       return c.json({ error: fileError }, 400);
     }
 
-    if (nextLat !== null && nextLng !== null) {
-      db.prepare(
-        `UPDATE spots SET name = ?, address = ?, phone = ?, url = ?, comment = ?, lat = ?, lng = ?, updated_at = datetime('now') WHERE id = ?`
-      ).run(name, address, phone, urlCheck.value, comment, nextLat, nextLng, spotId);
-    } else {
-      db.prepare(
-        `UPDATE spots SET name = ?, address = ?, phone = ?, url = ?, comment = ?, updated_at = datetime('now') WHERE id = ?`
-      ).run(name, address, phone, urlCheck.value, comment, spotId);
+    const hasColorIdField = formData.has('colorId');
+    let nextColorId: number | null = null;
+    if (hasColorIdField) {
+      const colorCheck = resolveValidColorId(db, existing.project_id, formData.get('colorId'));
+      if (!colorCheck.ok) {
+        return c.json({ error: colorCheck.error }, 400);
+      }
+      nextColorId = colorCheck.colorId;
     }
+
+    const sets = [
+      'name = ?',
+      'address = ?',
+      'phone = ?',
+      'url = ?',
+      'comment = ?',
+      "updated_at = datetime('now')",
+    ];
+    const params: Array<string | number | null> = [name, address, phone, urlCheck.value, comment];
+    if (nextLat !== null && nextLng !== null) {
+      sets.push('lat = ?', 'lng = ?');
+      params.push(nextLat, nextLng);
+    }
+    if (hasColorIdField) {
+      sets.push('color_id = ?');
+      params.push(nextColorId);
+    }
+    params.push(spotId);
+    db.prepare(`UPDATE spots SET ${sets.join(', ')} WHERE id = ?`).run(...params);
 
     const filesToRemove: string[] = [];
     if (deletePhotoIds.length > 0) {

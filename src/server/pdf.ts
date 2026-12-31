@@ -25,6 +25,7 @@ export interface PdfSpotData {
   name: string;
   lat: number;
   lng: number;
+  color?: string | null;
 }
 
 export interface GenerateProjectPdfParams {
@@ -525,7 +526,7 @@ export async function generateProjectMapPdf(
       const [sx, sy] = tr.toPage(spot.lng, spot.lat);
       if (sx < clipX - 10 || sx > clipX2 + 10 || sy < clipY - 10 || sy > clipY2 + 10) continue;
       doc.save();
-      doc.circle(sx, sy, 3.8).fillColor('#f97316').strokeColor('#ffffff').lineWidth(1).fillAndStroke();
+      doc.circle(sx, sy, 3.8).fillColor(spot.color ?? '#f97316').strokeColor('#ffffff').lineWidth(1).fillAndStroke();
       doc.circle(sx, sy, 1.3).fill('#ffffff');
       doc.restore();
     }

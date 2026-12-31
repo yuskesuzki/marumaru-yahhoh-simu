@@ -45,6 +45,8 @@ export interface ExportSpotInput {
   comment: string;
   lat: number;
   lng: number;
+  color?: string | null;
+  colorLabel?: string;
   photoFilenames: string[];
   createdAt: string;
   updatedAt: string;
@@ -136,6 +138,8 @@ export function buildExportFeatureCollection(
       phone: s.phone,
       url: s.url,
       comment: s.comment,
+      color: s.color ?? null,
+      colorLabel: s.colorLabel ?? '',
       photoCount: s.photoFilenames.length,
       photoFiles: s.photoFilenames.join(','),
       createdAt: s.createdAt,

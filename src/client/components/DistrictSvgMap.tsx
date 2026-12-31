@@ -700,7 +700,7 @@ export function DistrictSvgMap({
                   <ellipse cx="0" cy="0" rx="5" ry="2.2" fill="rgba(15,23,42,0.28)" />
                   <path
                     d="M0,0 C-5,-7 -10,-12 -10,-18 A10,10 0 1,1 10,-18 C10,-12 5,-7 0,0 Z"
-                    fill={isPinHovered ? '#ea580c' : '#f97316'}
+                    fill={pin.color ?? (isPinHovered ? '#ea580c' : '#f97316')}
                     stroke="#ffffff"
                     strokeWidth={isPinHovered ? 2.6 : 2.2}
                   />
@@ -723,14 +723,28 @@ export function DistrictSvgMap({
           }}
         >
           <div className="flex items-start gap-1.5">
-            <MapPin className="mt-0.5 h-3.5 w-3.5 shrink-0 text-orange-500" />
+            <MapPin
+              className="mt-0.5 h-3.5 w-3.5 shrink-0"
+              style={{ color: hoveredPinEntry.pin.color ?? '#f97316' }}
+            />
             <div className="min-w-0">
               <p className="line-clamp-2 max-w-[220px] text-xs font-extrabold leading-snug text-slate-900">
                 {hoveredPinEntry.pin.name}
               </p>
-              <p className="max-w-[220px] truncate text-[10px] font-semibold text-slate-500">
-                {hoveredPinEntry.district.name}
-              </p>
+              <div className="flex max-w-[220px] flex-wrap items-center gap-1.5">
+                <span className="truncate text-[10px] font-semibold text-slate-500">
+                  {hoveredPinEntry.district.name}
+                </span>
+                {hoveredPinEntry.pin.colorLabel && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-50 px-1.5 py-[1px] text-[9px] font-bold text-slate-700">
+                    <span
+                      className="h-1.5 w-1.5 rounded-full"
+                      style={{ backgroundColor: hoveredPinEntry.pin.color ?? '#f97316' }}
+                    />
+                    {hoveredPinEntry.pin.colorLabel}
+                  </span>
+                )}
+              </div>
             </div>
           </div>
         </div>

@@ -1,30 +1,74 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Camera, ChevronDown, ChevronUp, List, MapPin, Search, X } from 'lucide-react';
-import type { SpotItem } from '../../shared/types';
+import type { SpotColor, SpotItem } from '../../shared/types';
 
 interface Props {
   spots: SpotItem[];
+  spotColors: SpotColor[];
   selectedSpotId: number | null;
   onSelectSpot: (spot: SpotItem) => void;
 }
 
-export function SpotListFloatTable({ spots, selectedSpotId, onSelectSpot }: Props) {
+const UNASSIGNED_KEY = 'unassigned';
+
+export function SpotListFloatTable({
+  spots,
+  spotColors,
+  selectedSpotId,
+  onSelectSpot,
+}: Props) {
   const [open, setOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 640 : true
   );
   const [query, setQuery] = useState('');
+  const [selectedColorKeys, setSelectedColorKeys] = useState<string[]>([]);
+
+  const colorCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const spot of spots) {
+      const key = spot.colorId !== null ? String(spot.colorId) : UNASSIGNED_KEY;
+      map.set(key, (map.get(key) ?? 0) + 1);
+    }
+    return map;
+  }, [spots]);
+
+  const unassignedCount = colorCounts.get(UNASSIGNED_KEY) ?? 0;
+
+  // 色削除等で無効になった色フィルターキーを自動解除
+  useEffect(() => {
+    if (selectedColorKeys.length === 0) return;
+    const valid = new Set(spotColors.map((c) => String(c.id)));
+    if (unassignedCount > 0) valid.add(UNASSIGNED_KEY);
+    const next = selectedColorKeys.filter((k) => valid.has(k));
+    if (next.length !== selectedColorKeys.length) {
+      setSelectedColorKeys(next);
+    }
+  }, [selectedColorKeys, spotColors, unassignedCount]);
 
   const filteredSpots = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return spots;
-    return spots.filter(
-      (spot) =>
-        spot.name.toLowerCase().includes(q) || spot.address.toLowerCase().includes(q)
-    );
-  }, [spots, query]);
+    return spots.filter((spot) => {
+      if (selectedColorKeys.length > 0) {
+        const key = spot.colorId !== null ? String(spot.colorId) : UNASSIGNED_KEY;
+        if (!selectedColorKeys.includes(key)) return false;
+      }
+      if (q) {
+        const hit =
+          spot.name.toLowerCase().includes(q) || spot.address.toLowerCase().includes(q);
+        if (!hit) return false;
+      }
+      return true;
+    });
+  }, [spots, query, selectedColorKeys]);
 
   const showSearch = spots.length >= 6;
-  const isFiltered = query.trim().length > 0;
+  const isFiltered = query.trim().length > 0 || selectedColorKeys.length > 0;
+
+  const toggleColorKey = (key: string) => {
+    setSelectedColorKeys((prev) =>
+      prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
+    );
+  };
 
   return (
     <div
@@ -70,6 +114,79 @@ export function SpotListFloatTable({ spots, selectedSpotId, onSelectSpot }: Prop
               <ChevronUp className="h-4 w-4" />
             </button>
           </div>
+
+          {/* ピン色フィルターバー（Issue #22、複数選択時は OR 条件） */}
+          {(spotColors.length > 0 || unassignedCount > 0) && spots.length > 0 && (
+            <div className="flex shrink-0 flex-wrap items-center gap-1 border-b border-slate-100 px-2.5 py-1.5">
+              <button
+                type="button"
+                onClick={() => setSelectedColorKeys([])}
+                className={`rounded-full px-2 py-0.5 text-[10px] font-bold transition ${
+                  selectedColorKeys.length === 0
+                    ? 'bg-slate-800 text-white'
+                    : 'border border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                }`}
+              >
+                すべて
+              </button>
+              {spotColors.map((sc) => {
+                const key = String(sc.id);
+                const count = colorCounts.get(key) ?? 0;
+                const active = selectedColorKeys.includes(key);
+                return (
+                  <button
+                    key={sc.id}
+                    type="button"
+                    onClick={() => toggleColorKey(key)}
+                    aria-pressed={active}
+                    title={sc.label || sc.color}
+                    className={`inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-bold transition ${
+                      active
+                        ? 'border-slate-900 bg-slate-900 text-white shadow-sm'
+                        : count > 0
+                          ? 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                          : 'border-slate-100 bg-slate-50 text-slate-400 hover:bg-slate-100'
+                    }`}
+                  >
+                    <span
+                      className="h-2.5 w-2.5 shrink-0 rounded-full border border-white/80"
+                      style={{ backgroundColor: sc.color }}
+                    />
+                    {sc.label && <span className="max-w-[5rem] truncate">{sc.label}</span>}
+                    <span className={active ? 'text-white/80' : 'text-slate-400'}>{count}</span>
+                  </button>
+                );
+              })}
+              {unassignedCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => toggleColorKey(UNASSIGNED_KEY)}
+                  aria-pressed={selectedColorKeys.includes(UNASSIGNED_KEY)}
+                  title="標準色（未分類）"
+                  className={`inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-bold transition ${
+                    selectedColorKeys.includes(UNASSIGNED_KEY)
+                      ? 'border-orange-500 bg-orange-500 text-white shadow-sm'
+                      : 'border-orange-200 bg-orange-50 text-orange-800 hover:bg-orange-100'
+                  }`}
+                >
+                  <span
+                    className="h-2.5 w-2.5 shrink-0 rounded-full border border-white/80"
+                    style={{ backgroundColor: '#ea580c' }}
+                  />
+                  <span>標準</span>
+                  <span
+                    className={
+                      selectedColorKeys.includes(UNASSIGNED_KEY)
+                        ? 'text-white/80'
+                        : 'text-orange-600'
+                    }
+                  >
+                    {unassignedCount}
+                  </span>
+                </button>
+              )}
+            </div>
+          )}
 
           {/* 絞り込み検索（6件以上時） */}
           {showSearch && (
@@ -164,13 +281,27 @@ export function SpotListFloatTable({ spots, selectedSpotId, onSelectSpot }: Prop
                           )}
                         </td>
                         <td className="px-2 py-2 align-middle">
-                          <p
-                            className={`line-clamp-2 text-xs font-bold leading-snug ${
-                              isSelected ? 'text-orange-950' : 'text-slate-900'
-                            }`}
-                          >
-                            {spot.name}
-                          </p>
+                          <div className="flex items-start gap-1.5">
+                            <span
+                              className="mt-1 h-2.5 w-2.5 shrink-0 rounded-full border border-white shadow-sm"
+                              style={{ backgroundColor: spot.color ?? '#ea580c' }}
+                              title={spot.colorLabel || (spot.color ? spot.color : '標準色')}
+                            />
+                            <div className="min-w-0">
+                              <p
+                                className={`line-clamp-2 text-xs font-bold leading-snug ${
+                                  isSelected ? 'text-orange-950' : 'text-slate-900'
+                                }`}
+                              >
+                                {spot.name}
+                              </p>
+                              {spot.colorLabel && (
+                                <p className="mt-0.5 truncate text-[10px] font-semibold text-slate-500">
+                                  {spot.colorLabel}
+                                </p>
+                              )}
+                            </div>
+                          </div>
                         </td>
                         <td className="px-2 py-2 align-middle">
                           {trimmedAddress ? (

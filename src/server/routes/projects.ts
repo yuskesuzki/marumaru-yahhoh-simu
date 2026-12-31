@@ -28,6 +28,7 @@ import {
   type LoaFetcher,
 } from '../loa.js';
 import { generateProjectMapPdf } from '../pdf.js';
+import { ensureProjectSpotColors, replaceProjectSpotColors } from '../spot-colors.js';
 
 interface ProjectRow {
   id: number;
@@ -313,12 +314,16 @@ export function createProjectsRoute(opts: {
       updated_at: string;
     }>;
 
+    const spotColors = ensureProjectSpotColors(db, id);
+
     const spotRows = db
       .prepare(
-        `SELECT id, district_id, name, lat, lng
-         FROM spots
-         WHERE project_id = ?
-         ORDER BY id ASC`
+        `SELECT s.id, s.district_id, s.name, s.lat, s.lng,
+                s.color_id, c.color AS pin_color, c.label AS pin_color_label
+         FROM spots s
+         LEFT JOIN project_spot_colors c ON c.id = s.color_id
+         WHERE s.project_id = ?
+         ORDER BY s.id ASC`
       )
       .all(id) as unknown as Array<{
       id: number;
@@ -326,6 +331,9 @@ export function createProjectsRoute(opts: {
       name: string;
       lat: number;
       lng: number;
+      color_id: number | null;
+      pin_color: string | null;
+      pin_color_label: string | null;
     }>;
 
     const allPins: SpotPin[] = spotRows.map((s) => ({
@@ -334,6 +342,9 @@ export function createProjectsRoute(opts: {
       name: s.name,
       lat: s.lat,
       lng: s.lng,
+      colorId: s.color_id ?? null,
+      color: s.pin_color ?? null,
+      colorLabel: s.pin_color_label ?? '',
     }));
 
     const spotsByDistrict = new Map<number, SpotPin[]>();
@@ -366,9 +377,50 @@ export function createProjectsRoute(opts: {
     const detail: ProjectDetail = {
       ...mapProjectSummary(row, getProjectTags(db, id)),
       districts,
+      spotColors,
     };
 
     return c.json(detail);
+  });
+
+  // プロジェクトのピン色・ラベル一覧取得（Issue #22）
+  app.get('/:id/spot-colors', (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) {
+      return c.json({ error: '無効なプロジェクトIDです。' }, 400);
+    }
+
+    const project = db.prepare('SELECT id FROM projects WHERE id = ?').get(id) as
+      | { id: number }
+      | undefined;
+    if (!project) {
+      return c.json({ error: 'プロジェクトが見つかりません。' }, 404);
+    }
+
+    return c.json({ items: ensureProjectSpotColors(db, id) });
+  });
+
+  // プロジェクトのピン色・ラベル更新（増減・変更・ラベル編集）（Issue #22）
+  app.put('/:id/spot-colors', async (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) {
+      return c.json({ error: '無効なプロジェクトIDです。' }, 400);
+    }
+
+    const project = db.prepare('SELECT id FROM projects WHERE id = ?').get(id) as
+      | { id: number }
+      | undefined;
+    if (!project) {
+      return c.json({ error: 'プロジェクトが見つかりません。' }, 404);
+    }
+
+    const body = (await c.req.json().catch(() => null)) as { colors?: unknown } | null;
+    const result = replaceProjectSpotColors(db, id, body?.colors);
+    if (!result.ok) {
+      return c.json({ error: result.error }, 400);
+    }
+
+    return c.json({ items: result.colors });
   });
 
   // 市区町村プロジェクト一式の GeoJSON エクスポート
@@ -410,10 +462,13 @@ export function createProjectsRoute(opts: {
 
     const spotRows = db
       .prepare(
-        `SELECT id, district_id, project_id, name, address, phone, url, comment, lat, lng, created_at, updated_at
-         FROM spots
-         WHERE project_id = ?
-         ORDER BY id ASC`
+        `SELECT s.id, s.district_id, s.project_id, s.name, s.address, s.phone, s.url, s.comment, s.lat, s.lng,
+                c.color AS pin_color, c.label AS pin_color_label,
+                s.created_at, s.updated_at
+         FROM spots s
+         LEFT JOIN project_spot_colors c ON c.id = s.color_id
+         WHERE s.project_id = ?
+         ORDER BY s.id ASC`
       )
       .all(id) as unknown as Array<{
       id: number;
@@ -426,6 +481,8 @@ export function createProjectsRoute(opts: {
       comment: string;
       lat: number;
       lng: number;
+      pin_color: string | null;
+      pin_color_label: string | null;
       created_at: string;
       updated_at: string;
     }>;
@@ -508,6 +565,8 @@ export function createProjectsRoute(opts: {
         comment: s.comment,
         lat: s.lat,
         lng: s.lng,
+        color: s.pin_color ?? null,
+        colorLabel: s.pin_color_label ?? '',
         photoFilenames: photoFilesBySpot.get(s.id) ?? [],
         createdAt: s.created_at,
         updatedAt: s.updated_at,
@@ -590,8 +649,20 @@ export function createProjectsRoute(opts: {
     }
 
     const spotRows = db
-      .prepare('SELECT id, name, lat, lng FROM spots WHERE project_id = ? ORDER BY id ASC')
-      .all(id) as unknown as Array<{ id: number; name: string; lat: number; lng: number }>;
+      .prepare(
+        `SELECT s.id, s.name, s.lat, s.lng, c.color AS pin_color
+         FROM spots s
+         LEFT JOIN project_spot_colors c ON c.id = s.color_id
+         WHERE s.project_id = ?
+         ORDER BY s.id ASC`
+      )
+      .all(id) as unknown as Array<{
+      id: number;
+      name: string;
+      lat: number;
+      lng: number;
+      pin_color: string | null;
+    }>;
 
     const pdfBuffer = await generateProjectMapPdf({
       projectName: project.name,
@@ -604,7 +675,13 @@ export function createProjectsRoute(opts: {
         centerLng: d.center_lng,
         bbox: JSON.parse(d.bbox) as BBox,
       })),
-      spots: spotRows,
+      spots: spotRows.map((s) => ({
+        id: s.id,
+        name: s.name,
+        lat: s.lat,
+        lng: s.lng,
+        color: s.pin_color ?? null,
+      })),
       options: { paperSize, orientation, grid, includeIndex },
     });
 

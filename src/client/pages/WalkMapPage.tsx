@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import maplibregl, { type Map as MapLibreMap, type Marker, type StyleSpecification } from 'maplibre-gl';
 import {
@@ -13,14 +13,17 @@ import {
   Lock,
   MapPin,
   Move,
+  Palette,
   PlayCircle,
   Search,
+  Settings2,
   Target,
   Undo2,
   X,
 } from 'lucide-react';
-import type { DistrictDetail, DistrictStatus, SpotItem } from '../../shared/types';
+import type { DistrictDetail, DistrictStatus, SpotColor, SpotItem } from '../../shared/types';
 import { api } from '../api/client';
+import { SpotColorsDialog } from '../components/SpotColorsDialog';
 import { SpotDialog } from '../components/SpotDialog';
 import { SpotListFloatTable } from '../components/SpotListFloatTable';
 import { useToast } from '../components/Toast';
@@ -82,7 +85,8 @@ function createCombinedMapStyle(initialBaseMap: BaseMapId): StyleSpecification {
 function createPinElement(
   label: string,
   variant: 'saved' | 'temp' | 'moving',
-  isSelected = false
+  isSelected = false,
+  pinColor?: string | null
 ): HTMLElement {
   const wrapper = document.createElement('button');
   wrapper.type = 'button';
@@ -91,7 +95,12 @@ function createPinElement(
   }`;
   wrapper.setAttribute('aria-label', label);
 
-  const color = variant === 'saved' ? '#ea580c' : '#2563eb';
+  const color =
+    variant === 'saved'
+      ? (pinColor ?? '#ea580c')
+      : variant === 'temp'
+        ? (pinColor ?? '#2563eb')
+        : '#2563eb';
   const highlightedSaved = variant === 'saved' && isSelected;
   const labelClasses = highlightedSaved
     ? 'rounded-md bg-orange-50 px-1.5 py-0.5 text-[11px] font-extrabold text-orange-950 shadow-md border-2 border-orange-500'
@@ -177,6 +186,10 @@ export function WalkMapPage() {
   // Issue #19: 一覧テーブル選択中の訪問地点ID
   const [selectedSpotId, setSelectedSpotId] = useState<number | null>(null);
 
+  // Issue #22: ピン色選択・色/ラベル設定ダイアログ
+  const [selectedColorId, setSelectedColorId] = useState<number | null>(null);
+  const [colorDialogOpen, setColorDialogOpen] = useState(false);
+
   // ダイアログ状態
   const [dialogState, setDialogState] = useState<{
     open: boolean;
@@ -184,8 +197,17 @@ export function WalkMapPage() {
     lat: number;
     lng: number;
     initialAddress: string;
+    initialColorId: number | null;
     spot: SpotItem | null;
-  }>({ open: false, mode: 'create', lat: 0, lng: 0, initialAddress: '', spot: null });
+  }>({
+    open: false,
+    mode: 'create',
+    lat: 0,
+    lng: 0,
+    initialAddress: '',
+    initialColorId: null,
+    spot: null,
+  });
 
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<MapLibreMap | null>(null);
@@ -197,14 +219,27 @@ export function WalkMapPage() {
   const userMarkerRef = useRef<Marker | null>(null);
   const statusRef = useRef<DistrictStatus>('unvisited');
   const movingStateRef = useRef<MovingState | null>(null);
+  const selectedColorIdRef = useRef<number | null>(null);
+  const spotColorsRef = useRef<SpotColor[]>([]);
 
   const isCompleted = district?.status === 'completed';
 
   useEffect(() => {
     if (district) {
       statusRef.current = district.status;
+      spotColorsRef.current = district.spotColors;
+      setSelectedColorId((prev) => {
+        if (prev !== null && !district.spotColors.some((c) => c.id === prev)) {
+          return null;
+        }
+        return prev;
+      });
     }
   }, [district]);
+
+  useEffect(() => {
+    selectedColorIdRef.current = selectedColorId;
+  }, [selectedColorId]);
 
   useEffect(() => {
     movingStateRef.current = movingState;
@@ -326,10 +361,10 @@ export function WalkMapPage() {
     }
   }, []);
 
-  const placeTempMarker = useCallback((map: MapLibreMap, lng: number, lat: number) => {
+  const placeTempMarker = useCallback((map: MapLibreMap, lng: number, lat: number, pinColor?: string | null) => {
     tempMarkerRef.current?.remove();
     tempMarkerRef.current = new maplibregl.Marker({
-      element: createPinElement('新しい訪問地点', 'temp'),
+      element: createPinElement('新しい訪問地点', 'temp', false, pinColor),
       anchor: 'bottom',
     })
       .setLngLat([lng, lat])
@@ -399,13 +434,17 @@ export function WalkMapPage() {
         return;
       }
 
-      placeTempMarker(map, lng, lat);
+      const currentColorId = selectedColorIdRef.current;
+      const currentColor =
+        spotColorsRef.current.find((c) => c.id === currentColorId)?.color ?? '#ea580c';
+      placeTempMarker(map, lng, lat, currentColor);
       setDialogState({
         open: true,
         mode: 'create',
         lat,
         lng,
         initialAddress: '',
+        initialColorId: currentColorId,
         spot: null,
       });
     });
@@ -491,7 +530,7 @@ export function WalkMapPage() {
       .filter((spot) => spot.id !== movingSpotId)
       .map((spot) => {
         const isSelected = spot.id === selectedSpotId;
-        const el = createPinElement(spot.name, 'saved', isSelected);
+        const el = createPinElement(spot.name, 'saved', isSelected, spot.color);
         el.addEventListener('click', (e) => {
           e.stopPropagation();
           if (movingStateRef.current) return;
@@ -504,6 +543,7 @@ export function WalkMapPage() {
             lat: spot.lat,
             lng: spot.lng,
             initialAddress: '',
+            initialColorId: spot.colorId,
             spot,
           });
         });
@@ -679,13 +719,16 @@ export function WalkMapPage() {
         zoom: Math.max(map.getZoom(), 17),
         essential: true,
       });
-      placeTempMarker(map, result.lng, result.lat);
+      const currentColor =
+        district.spotColors.find((c) => c.id === selectedColorId)?.color ?? '#ea580c';
+      placeTempMarker(map, result.lng, result.lat, currentColor);
       setDialogState({
         open: true,
         mode: 'create',
         lat: result.lat,
         lng: result.lng,
         initialAddress: query,
+        initialColorId: selectedColorId,
         spot: null,
       });
       showToast('住所の位置にピンを立てました', 'success');
@@ -820,6 +863,26 @@ export function WalkMapPage() {
       },
       { enableHighAccuracy: true, timeout: 10000, maximumAge: 5000 }
     );
+  };
+
+  const spotCountByColorId = useMemo(() => {
+    const map = new Map<number, number>();
+    if (!district) return map;
+    for (const s of district.spots) {
+      if (s.colorId !== null) {
+        map.set(s.colorId, (map.get(s.colorId) ?? 0) + 1);
+      }
+    }
+    return map;
+  }, [district]);
+
+  const handleSaveSpotColors = async (
+    nextColors: Array<{ id?: number; color: string; label: string }>
+  ) => {
+    if (!district) return;
+    await api.updateProjectSpotColors(district.projectId, nextColors);
+    await fetchDistrict(true);
+    showToast('ピンの色・ラベル設定を保存しました', 'success');
   };
 
   const handleFitDistrict = () => {
@@ -976,6 +1039,67 @@ export function WalkMapPage() {
           </div>
         </div>
 
+        {/* Issue #22: ピン色選択・ラベル設定バー */}
+        {!movingState && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 bg-white px-3 py-1.5 sm:px-4">
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+              <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-bold text-slate-600">
+                <Palette className="h-3.5 w-3.5 text-slate-500" />
+                ピン色:
+              </span>
+              <button
+                type="button"
+                onClick={() => setSelectedColorId(null)}
+                aria-pressed={selectedColorId === null}
+                title="標準 (#ea580c)"
+                className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-2 text-[11px] font-bold transition ${
+                  selectedColorId === null
+                    ? 'border-slate-900 bg-slate-900 text-white shadow-sm ring-2 ring-slate-900/15'
+                    : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                <span
+                  className="h-3.5 w-3.5 shrink-0 rounded-full border border-white/90 shadow-sm"
+                  style={{ backgroundColor: '#ea580c' }}
+                />
+                <span>標準</span>
+              </button>
+              {district.spotColors.map((sc) => {
+                const active = selectedColorId === sc.id;
+                return (
+                  <button
+                    key={sc.id}
+                    type="button"
+                    onClick={() => setSelectedColorId(sc.id)}
+                    aria-pressed={active}
+                    title={sc.label ? `${sc.label} (${sc.color})` : sc.color}
+                    className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-2 text-[11px] font-bold transition ${
+                      active
+                        ? 'border-slate-900 bg-slate-900 text-white shadow-sm ring-2 ring-slate-900/15'
+                        : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <span
+                      className="h-3.5 w-3.5 shrink-0 rounded-full border border-white/90 shadow-sm"
+                      style={{ backgroundColor: sc.color }}
+                    />
+                    {sc.label && <span className="max-w-[7rem] truncate">{sc.label}</span>}
+                  </button>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              onClick={() => setColorDialogOpen(true)}
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-[11px] font-bold text-slate-700 transition hover:bg-slate-100"
+              aria-label="ピンの色・ラベルを設定"
+            >
+              <Settings2 className="h-3.5 w-3.5" />
+              <span>色・ラベル設定</span>
+            </button>
+          </div>
+        )}
+
         {/* Issue #1: 住所検索バー */}
         {!isCompleted && !movingState && (
           <form
@@ -1110,6 +1234,7 @@ export function WalkMapPage() {
         {!movingState && (
           <SpotListFloatTable
             spots={district.spots}
+            spotColors={district.spotColors}
             selectedSpotId={selectedSpotId}
             onSelectSpot={handleFocusSpot}
           />
@@ -1162,11 +1287,22 @@ export function WalkMapPage() {
         lat={dialogState.lat}
         lng={dialogState.lng}
         initialAddress={dialogState.initialAddress}
+        initialColorId={dialogState.initialColorId}
+        spotColors={district.spotColors}
         spot={dialogState.spot}
         onClose={handleCloseDialog}
         onSave={handleSaveSpot}
         onDelete={handleDeleteSpot}
         onStartMove={handleStartMove}
+      />
+
+      {/* Issue #22: ピン色・ラベル設定ダイアログ */}
+      <SpotColorsDialog
+        open={colorDialogOpen}
+        spotColors={district.spotColors}
+        spotCountByColorId={spotCountByColorId}
+        onClose={() => setColorDialogOpen(false)}
+        onSave={handleSaveSpotColors}
       />
     </div>
   );
